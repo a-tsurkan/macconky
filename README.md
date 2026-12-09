@@ -44,6 +44,8 @@ make autostart  # запуск при входе в систему (LaunchAgent)
 В папке [`windows/`](windows) — порт на Rust для Windows 10 и 11 (x64 и ARM64): тот же формат конфига,
 те же переменные и тема Glass ([`themes/glass-windows.conf`](themes/glass-windows.conf)).
 
+<img src="docs/windows.png" width="284" alt="WinConky, тема Glass">
+
 1. Скачайте `WinConky-x.y.z-x64.zip` (или `-arm64.zip`) со страницы [Releases](../../releases) и распакуйте.
 2. Запустите `winconky.exe`. Бинарник не подписан: SmartScreen предупредит о неизвестном издателе —
    «Подробнее» → «Выполнить в любом случае».
@@ -52,7 +54,7 @@ make autostart  # запуск при входе в систему (LaunchAgent)
    Конфиг перечитывается сам при сохранении файла.
 
 Окно прозрачно для мыши, лежит на слое рабочего стола и поднимается поверх, когда нажато «Свернуть все» (Win+D).
-Размытие под панелью: `windows_blur = true`; ключи `windows_*` (`windows_corner_radius`, `windows_bar_radius`,
+Размытие под панелью: `windows_blur = true` (на виртуальных машинах без видеокарты выключается само, там DWM рисует его чёрным); ключи `windows_*` (`windows_corner_radius`, `windows_bar_radius`,
 `windows_graph_style`…) работают так же, как `macos_*`, и macOS-темы открываются без правок.
 
 Отличия от macOS-версии:
