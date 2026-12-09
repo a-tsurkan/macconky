@@ -4,6 +4,8 @@
 #[cfg(not(windows))]
 mod demo;
 #[cfg(windows)]
+pub mod lhm;
+#[cfg(windows)]
 pub mod win;
 
 #[cfg(not(windows))]

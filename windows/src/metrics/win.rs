@@ -355,12 +355,23 @@ impl Pdh {
         if r != PDH_MORE_DATA || size == 0 {
             return Vec::new();
         }
-        let mut buf = AlignedBuf::new(size as usize + 16);
-        let items = buf.as_mut_ptr() as *mut PDH_FMT_COUNTERVALUE_ITEM_W;
-        let r = unsafe { PdhGetFormattedCounterArrayW(c, fmt, &mut size, &mut count, Some(items)) };
-        if r != 0 {
-            return Vec::new();
-        }
+        // New instances (processes, GPU engines) can appear between the size query and the read:
+        // then the call asks for more room again.
+        let mut attempt = 0;
+        let (buf, items) = loop {
+            let mut buf = AlignedBuf::new(size as usize + 4096);
+            size = (buf.len() - 16) as u32;
+            let items = buf.as_mut_ptr() as *mut PDH_FMT_COUNTERVALUE_ITEM_W;
+            let r = unsafe { PdhGetFormattedCounterArrayW(c, fmt, &mut size, &mut count, Some(items)) };
+            if r == 0 {
+                break (buf, items);
+            }
+            attempt += 1;
+            if r != PDH_MORE_DATA || attempt >= 3 {
+                return Vec::new();
+            }
+        };
+        let _keep = &buf;
         let mut out = Vec::with_capacity(count as usize);
         for i in 0..count as usize {
             let it = unsafe { &*items.add(i) };
@@ -379,9 +390,25 @@ impl Pdh {
 
 struct GpuAdapter {
     handle: u32,
+    luid: LUID,
     fan_seen: bool,
     fan_max: f64,
+    /// Per-node (engine) running time, 100 ns units, at `sampled`: GPU load the way Task Manager
+    /// and System Informer compute it.
+    nodes: Vec<i64>,
+    sampled: Option<Instant>,
 }
+
+/// One ACPI thermal zone, with what is needed to tell a live sensor from a constant the firmware
+/// reports (many boards return a fixed 27.8 °C or 40 °C forever).
+struct Zone {
+    value: f64,
+    first_seen: Instant,
+    changed: bool,
+}
+
+/// A zone that has not moved for this long is a constant, not a sensor.
+const ZONE_STATIC_SECS: u64 = 180;
 
 #[derive(Default)]
 struct VolState {
@@ -424,6 +451,10 @@ pub struct Monitor {
     wifi_cache: (Option<Instant>, Option<WifiInfo>),
     gpus: Option<Vec<GpuAdapter>>,
     gpu_cached: (u64, Option<GpuInfo>),
+    zones: HashMap<String, Zone>,
+    zones_tick: u64,
+    lhm: super::lhm::Lhm,
+    lhm_fan_max: HashMap<String, f64>,
     bat_health: (Option<Instant>, Option<BatteryHealth>),
     ssd: HashMap<usize, (Instant, Option<SsdHealth>)>,
     vols: Arc<Mutex<VolState>>,
@@ -473,6 +504,10 @@ impl Monitor {
             wifi_cache: (None, None),
             gpus: None,
             gpu_cached: (u64::MAX, None),
+            zones: HashMap::new(),
+            zones_tick: u64::MAX,
+            lhm: super::lhm::Lhm::start(),
+            lhm_fan_max: HashMap::new(),
             bat_health: (None, None),
             ssd: HashMap::new(),
             vols: Arc::new(Mutex::new(VolState::default())),
@@ -1145,7 +1180,14 @@ impl Monitor {
                     e.pAdapters = infos.as_mut_ptr();
                     if D3DKMTEnumAdapters2(&mut e).0 >= 0 {
                         for a in infos.iter().take(e.NumAdapters as usize) {
-                            list.push(GpuAdapter { handle: a.hAdapter, fan_seen: false, fan_max: 0.0 });
+                            list.push(GpuAdapter {
+                                handle: a.hAdapter,
+                                luid: a.AdapterLuid,
+                                fan_seen: false,
+                                fan_max: 0.0,
+                                nodes: Vec::new(),
+                                sampled: None,
+                            });
                         }
                     }
                 }
@@ -1167,35 +1209,88 @@ impl Monitor {
         if st.0 >= 0 { Some(pd) } else { None }
     }
 
+    /// Running time of every engine (node) of an adapter, in 100 ns units.
+    fn node_times(luid: LUID) -> Option<Vec<i64>> {
+        unsafe {
+            let mut q = D3DKMT_QUERYSTATISTICS { Type: D3DKMT_QUERYSTATISTICS_ADAPTER, AdapterLuid: luid, ..Default::default() };
+            if D3DKMTQueryStatistics(&q).0 < 0 {
+                return None;
+            }
+            let count = q.QueryResult.AdapterInformation.NodeCount;
+            if count == 0 || count > 256 {
+                return None;
+            }
+            let mut out = Vec::with_capacity(count as usize);
+            for node in 0..count {
+                q = D3DKMT_QUERYSTATISTICS { Type: D3DKMT_QUERYSTATISTICS_NODE, AdapterLuid: luid, ..Default::default() };
+                q.Anonymous.QueryNode = D3DKMT_QUERYSTATISTICS_QUERY_NODE { NodeId: node };
+                let t = if D3DKMTQueryStatistics(&q).0 >= 0 { q.QueryResult.NodeInformation.GlobalInformation.RunningTime } else { 0 };
+                out.push(t);
+            }
+            Some(out)
+        }
+    }
+
+    /// GPU load from the kernel's per-engine statistics: the busiest engine of the busiest
+    /// adapter, as in Task Manager. Needs no performance counters and works for every WDDM GPU.
+    fn gpu_load_d3dkmt(&mut self) -> Option<f64> {
+        let now = Instant::now();
+        let mut best: Option<f64> = None;
+        for ad in self.adapters().iter_mut() {
+            let Some(times) = Self::node_times(ad.luid) else { continue };
+            if let Some(prev_t) = ad.sampled {
+                let dt = now.duration_since(prev_t).as_secs_f64() * 1e7;
+                if dt > 0.0 && ad.nodes.len() == times.len() {
+                    let busiest = times
+                        .iter()
+                        .zip(&ad.nodes)
+                        .map(|(t, p)| (t - p).max(0) as f64 / dt * 100.0)
+                        .fold(0.0, f64::max)
+                        .min(100.0);
+                    best = Some(best.map_or(busiest, |b| b.max(busiest)));
+                }
+            }
+            ad.nodes = times;
+            ad.sampled = Some(now);
+        }
+        best
+    }
+
     pub fn gpu(&mut self) -> Option<GpuInfo> {
         if self.gpu_cached.0 == self.tick {
             return self.gpu_cached.1.clone();
         }
-        let mut util = None;
+        let mut util = self.gpu_load_d3dkmt();
         let mut mem = 0.0;
         if let Some(p) = self.pdh.as_mut() {
-            // Task Manager: per engine, the sum over processes; the GPU is the busiest engine.
-            let mut engines: HashMap<String, f64> = HashMap::new();
-            for (name, v) in p.array("\\GPU Engine(*)\\Utilization Percentage") {
-                let key = name.split("_luid_").nth(1).unwrap_or(&name).to_string();
-                *engines.entry(key).or_default() += v;
-            }
-            if !engines.is_empty() {
-                util = Some(engines.values().cloned().fold(0.0, f64::max).min(100.0));
+            if util.is_none() {
+                // Task Manager: per engine, the sum over processes; the GPU is the busiest engine.
+                let mut engines: HashMap<String, f64> = HashMap::new();
+                for (name, v) in p.array("\\GPU Engine(*)\\Utilization Percentage") {
+                    let key = name.split("_luid_").nth(1).unwrap_or(&name).to_string();
+                    *engines.entry(key).or_default() += v;
+                }
+                if !engines.is_empty() {
+                    util = Some(engines.values().cloned().fold(0.0, f64::max).min(100.0));
+                }
             }
             mem = p.array("\\GPU Adapter Memory(*)\\Dedicated Usage").iter().map(|x| x.1).sum();
+        }
+        if util.is_none() {
+            util = self.lhm.gpu_load();
         }
         let mut temp: Option<f64> = None;
         let mut fan: Option<f64> = None;
         let handles: Vec<u32> = self.adapters().iter().map(|a| a.handle).collect();
         for (i, h) in handles.iter().enumerate() {
             if let Some(pd) = Self::perf_data(*h) {
-                if pd.Temperature > 0 {
+                // Deci-degrees Celsius; drivers without a sensor report 0.
+                if pd.Temperature > 0 && pd.Temperature < 1500 {
                     let t = pd.Temperature as f64 / 10.0;
                     temp = Some(temp.map_or(t, |x: f64| x.max(t)));
                 }
                 let ad = &mut self.adapters()[i];
-                if pd.FanRPM > 0 {
+                if pd.FanRPM > 0 && pd.FanRPM < 20000 {
                     ad.fan_seen = true;
                     ad.fan_max = ad.fan_max.max(pd.FanRPM as f64);
                 }
@@ -1204,7 +1299,12 @@ impl Monitor {
                 }
             }
         }
-        let info = if util.is_none() && temp.is_none() {
+        if temp.is_none() {
+            temp = self.lhm.gpu_temperature();
+        }
+        // An adapter is there (the load is known, if only after the second sample): show it.
+        let has_gpu = !self.adapters().is_empty();
+        let info = if util.is_none() && temp.is_none() && !has_gpu {
             None
         } else {
             Some(GpuInfo { util: util.unwrap_or(0.0), mem_used: mem, temperature: temp, fan_rpm: fan, name: String::new() })
@@ -1213,28 +1313,113 @@ impl Monitor {
         info
     }
 
-    pub fn temperatures(&mut self) -> Vec<Sensor> {
-        let Some(p) = self.pdh.as_mut() else { return Vec::new() };
-        let mut out: Vec<Sensor> = p
-            .array("\\Thermal Zone Information(*)\\Temperature")
+    /// ACPI thermal zones, in °C, with the time each was first seen and whether it ever moved.
+    fn refresh_zones(&mut self) {
+        if self.zones_tick == self.tick {
+            return;
+        }
+        self.zones_tick = self.tick;
+        let Some(p) = self.pdh.as_mut() else { return };
+        // Tenths of a kelvin (Windows 10+); the plain counter is whole kelvins.
+        let mut raw: Vec<(String, f64)> = p
+            .array("\\Thermal Zone Information(*)\\High Precision Temperature")
             .into_iter()
-            .filter(|(_, k)| *k > 200.0)
-            .map(|(n, k)| Sensor { name: n, value: k - 273.15 })
-            .filter(|s| s.value > 5.0 && s.value < 130.0)
+            .map(|(n, k)| (n, k / 10.0))
             .collect();
+        if raw.is_empty() {
+            raw = p.array("\\Thermal Zone Information(*)\\Temperature");
+        }
+        let now = Instant::now();
+        let mut seen = std::collections::HashSet::new();
+        for (name, k) in raw {
+            if k <= 200.0 {
+                continue;
+            }
+            let c = k - 273.15;
+            if !(5.0..130.0).contains(&c) {
+                continue;
+            }
+            seen.insert(name.clone());
+            let z = self.zones.entry(name).or_insert(Zone { value: c, first_seen: now, changed: false });
+            if (z.value - c).abs() > 0.05 {
+                z.changed = true;
+            }
+            z.value = c;
+        }
+        self.zones.retain(|n, _| seen.contains(n));
+    }
+
+    /// ACPI zones that behave like sensors: those that changed, and those still too new to judge.
+    fn live_zones(&mut self) -> Vec<Sensor> {
+        self.refresh_zones();
+        let mut v: Vec<Sensor> = self
+            .zones
+            .iter()
+            .filter(|(_, z)| z.changed || z.first_seen.elapsed().as_secs() < ZONE_STATIC_SECS)
+            .map(|(n, z)| Sensor { name: n.clone(), value: z.value })
+            .collect();
+        v.sort_by(|a, b| a.name.cmp(&b.name));
+        v
+    }
+
+    pub fn temperatures(&mut self) -> Vec<Sensor> {
+        let mut out = self.live_zones();
+        for s in self.lhm.sensors() {
+            if s.kind == "Temperature" && s.value > 1.0 && s.value < 150.0 {
+                out.push(Sensor { name: format!("{} {}", s.hardware().trim_start_matches('/'), s.name), value: s.value });
+            }
+        }
         if let Some(t) = self.gpu_temperature() {
             out.push(Sensor { name: "GPU".into(), value: t });
         }
         out
     }
 
+    /// Every ACPI zone, constants included, for `--sensors`.
+    pub fn thermal_zones(&mut self) -> Vec<(String, f64, &'static str)> {
+        self.refresh_zones();
+        let mut v: Vec<(String, f64, &'static str)> = self
+            .zones
+            .iter()
+            .map(|(n, z)| {
+                let state = if z.changed {
+                    "live"
+                } else if z.first_seen.elapsed().as_secs() < ZONE_STATIC_SECS {
+                    "not changed yet"
+                } else {
+                    "constant, ignored"
+                };
+                (n.clone(), z.value, state)
+            })
+            .collect();
+        v.sort_by(|a, b| a.0.cmp(&b.0));
+        v
+    }
+
+    pub fn hw_monitor(&self) -> Option<&'static str> {
+        self.lhm.source()
+    }
+
+    pub fn wait_hw_monitor(&self) {
+        self.lhm.wait_first(std::time::Duration::from_secs(3));
+    }
+
+    /// CPU temperature. Windows has no API for the die temperature: it comes from
+    /// LibreHardwareMonitor / OpenHardwareMonitor when one is running. Otherwise an ACPI zone
+    /// named like the CPU, then the hottest zone that is a real sensor; zones that report a
+    /// constant are skipped, so the theme shows a dash rather than a made-up number.
     pub fn cpu_temperature(&mut self, _max: bool) -> Option<f64> {
-        let zones: Vec<Sensor> = self.temperatures().into_iter().filter(|s| s.name != "GPU").collect();
-        // Prefer zones named like the CPU, else the hottest ACPI zone.
-        let cpu: Vec<&Sensor> = zones.iter().filter(|s| {
-            let n = s.name.to_uppercase();
-            n.contains("CPU") || n.contains("PROC") || n.contains("CPUZ")
-        }).collect();
+        if let Some(t) = self.lhm.cpu_temperature() {
+            return Some(t);
+        }
+        let zones = self.live_zones();
+        let cpu: Vec<&Sensor> = zones
+            .iter()
+            .filter(|s| {
+                let n = s.name.to_uppercase();
+                n.contains("CPU") || n.contains("PROC") || n.contains("PKG") || n.contains("CORE")
+            })
+            .collect();
         let pick = if cpu.is_empty() { zones.iter().collect::<Vec<_>>() } else { cpu };
         pick.iter().map(|s| s.value).reduce(f64::max)
     }
@@ -1254,21 +1439,35 @@ impl Monitor {
         self.temperatures().into_iter().find(|s| s.name.to_lowercase().contains(&m)).map(|s| s.value)
     }
 
-    pub fn fan_count(&mut self) -> usize {
+    /// Fans: from the hardware monitor when it runs (motherboard and GPU), else the GPU driver's.
+    /// (rpm, highest rpm seen)
+    fn fans(&mut self) -> Vec<(f64, f64)> {
+        let lhm = self.lhm.fans();
+        if !lhm.is_empty() {
+            return lhm
+                .into_iter()
+                .map(|f| {
+                    let max = self.lhm_fan_max.entry(f.identifier.clone()).or_insert(0.0);
+                    *max = max.max(f.value);
+                    (f.value, *max)
+                })
+                .collect();
+        }
         let _ = self.gpu();
-        self.adapters().iter().filter(|a| a.fan_seen).count()
+        let list: Vec<(u32, f64)> = self.adapters().iter().filter(|a| a.fan_seen).map(|a| (a.handle, a.fan_max)).collect();
+        list.into_iter().map(|(h, max)| (Self::perf_data(h).map(|p| p.FanRPM as f64).unwrap_or(0.0), max)).collect()
+    }
+
+    pub fn fan_count(&mut self) -> usize {
+        self.fans().len()
     }
 
     pub fn fan_rpm(&mut self, i: usize) -> Option<f64> {
-        let _ = self.gpu();
-        let handles: Vec<u32> = self.adapters().iter().filter(|a| a.fan_seen).map(|a| a.handle).collect();
-        let h = *handles.get(i)?;
-        Self::perf_data(h).map(|p| p.FanRPM as f64)
+        self.fans().get(i).map(|f| f.0)
     }
 
     pub fn fan_max(&mut self, i: usize) -> Option<f64> {
-        let fans: Vec<f64> = self.adapters().iter().filter(|a| a.fan_seen).map(|a| a.fan_max).collect();
-        fans.get(i).map(|m| m.max(2500.0))
+        self.fans().get(i).map(|f| f.1.max(2500.0))
     }
 
     pub fn fan_min(&mut self, i: usize) -> Option<f64> {
@@ -1443,28 +1642,42 @@ fn enumerate_volumes() -> Vec<Volume> {
 // ---- battery
 
 fn query_battery_health() -> Option<BatteryHealth> {
+    // Every battery the system has (some laptops have two, and the first interface is not always
+    // the system battery): capacities add up, cycles are the most worn one's.
+    let mut all: Vec<BatteryHealth> = Vec::new();
     unsafe {
         let info = SetupDiGetClassDevsW(Some(&GUID_DEVCLASS_BATTERY), PCWSTR::null(), None, DIGCF_PRESENT | DIGCF_DEVICEINTERFACE).ok()?;
-        let mut result = None;
-        let mut did = SP_DEVICE_INTERFACE_DATA { cbSize: std::mem::size_of::<SP_DEVICE_INTERFACE_DATA>() as u32, ..Default::default() };
-        if SetupDiEnumDeviceInterfaces(info, None, &GUID_DEVCLASS_BATTERY, 0, &mut did).is_ok() {
+        for index in 0..8u32 {
+            let mut did = SP_DEVICE_INTERFACE_DATA { cbSize: std::mem::size_of::<SP_DEVICE_INTERFACE_DATA>() as u32, ..Default::default() };
+            if SetupDiEnumDeviceInterfaces(info, None, &GUID_DEVCLASS_BATTERY, index, &mut did).is_err() {
+                break;
+            }
             let mut need = 0u32;
             let _ = SetupDiGetDeviceInterfaceDetailW(info, &did, None, 0, Some(&mut need), None);
-            if need > 0 {
-                let mut buf = vec![0u8; need as usize + 8];
-                let detail = buf.as_mut_ptr() as *mut SP_DEVICE_INTERFACE_DETAIL_DATA_W;
-                (*detail).cbSize = std::mem::size_of::<SP_DEVICE_INTERFACE_DETAIL_DATA_W>() as u32;
-                if SetupDiGetDeviceInterfaceDetailW(info, &did, Some(detail), need, None, None).is_ok() {
-                    let path_ptr = std::ptr::addr_of!((*detail).DevicePath) as *const u16;
-                    let len = (0..).take_while(|&i| *path_ptr.add(i) != 0).count();
-                    let path = String::from_utf16_lossy(std::slice::from_raw_parts(path_ptr, len));
-                    result = battery_from_device(&path);
+            if need == 0 {
+                continue;
+            }
+            let mut buf = AlignedBuf::new(need as usize + 8);
+            let detail = buf.as_mut_ptr() as *mut SP_DEVICE_INTERFACE_DETAIL_DATA_W;
+            (*detail).cbSize = std::mem::size_of::<SP_DEVICE_INTERFACE_DETAIL_DATA_W>() as u32;
+            if SetupDiGetDeviceInterfaceDetailW(info, &did, Some(detail), need, None, None).is_ok() {
+                let path_ptr = std::ptr::addr_of!((*detail).DevicePath) as *const u16;
+                let len = (0..).take_while(|&i| *path_ptr.add(i) != 0).count();
+                let path = String::from_utf16_lossy(std::slice::from_raw_parts(path_ptr, len));
+                if let Some(h) = battery_from_device(&path) {
+                    all.push(h);
                 }
             }
         }
         let _ = SetupDiDestroyDeviceInfoList(info);
-        result
     }
+    let first = all.first()?.clone();
+    Some(BatteryHealth {
+        design_capacity: all.iter().map(|h| h.design_capacity).sum(),
+        full_capacity: all.iter().map(|h| h.full_capacity).sum(),
+        cycles: all.iter().filter_map(|h| h.cycles).max(),
+        temperature: first.temperature.or_else(|| all.iter().find_map(|h| h.temperature)),
+    })
 }
 
 fn battery_from_device(path: &str) -> Option<BatteryHealth> {
@@ -1479,7 +1692,11 @@ fn battery_from_device(path: &str) -> Option<BatteryHealth> {
         let out = unsafe {
             std::slice::from_raw_parts_mut(&mut bi as *mut _ as *mut u8, std::mem::size_of::<BATTERY_INFORMATION>())
         };
-        if ioctl(h, IOCTL_BATTERY_QUERY_INFORMATION, as_bytes(&q), out).is_some() && bi.DesignedCapacity > 0 {
+        // BATTERY_SYSTEM_BATTERY: not a peripheral's battery.
+        if ioctl(h, IOCTL_BATTERY_QUERY_INFORMATION, as_bytes(&q), out).is_some()
+            && bi.DesignedCapacity > 0
+            && bi.Capabilities & 0x8000_0000 != 0
+        {
             let mut health = BatteryHealth {
                 design_capacity: bi.DesignedCapacity,
                 full_capacity: bi.FullChargedCapacity,

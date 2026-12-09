@@ -193,6 +193,13 @@ impl Monitor {
     pub fn temperatures(&mut self) -> Vec<Sensor> {
         vec![Sensor { name: "\\_TZ.THM0".into(), value: 55.0 }]
     }
+    pub fn thermal_zones(&mut self) -> Vec<(String, f64, &'static str)> {
+        vec![("\\_TZ.THM0".into(), 55.0, "live")]
+    }
+    pub fn hw_monitor(&self) -> Option<&'static str> {
+        None
+    }
+    pub fn wait_hw_monitor(&self) {}
     pub fn fan_count(&mut self) -> usize {
         1
     }

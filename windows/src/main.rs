@@ -80,21 +80,7 @@ fn parse_options() -> Options {
                 std::process::exit(0)
             }
             "--sensors" => {
-                let mut m = metrics::Monitor::new();
-                m.tick(1.0);
-                std::thread::sleep(std::time::Duration::from_millis(500));
-                m.tick(1.0);
-                println!("Temperature sensors:");
-                for s in m.temperatures() {
-                    println!("  {:<40} {:.1} °C", s.name, s.value);
-                }
-                println!("Fans: {}", m.fan_count());
-                for i in 0..m.fan_count() {
-                    println!("  fan {i}: {:.0} rpm", m.fan_rpm(i).unwrap_or(0.0));
-                }
-                if let Some(g) = m.gpu() {
-                    println!("GPU: {:.0}% {}", g.util, g.temperature.map(|t| format!("{t:.0} °C")).unwrap_or_default());
-                }
+                print_sensors();
                 std::process::exit(0)
             }
             "-v" | "-V" | "--version" => {
@@ -205,4 +191,58 @@ fn main() {
         }
     };
     std::process::exit(code);
+}
+
+/// `--sensors`: every source of temperatures, fans, GPU load and battery wear, to see on a given
+/// machine what WinConky can read and where each value comes from.
+fn print_sensors() {
+    let mut m = metrics::Monitor::new();
+    m.wait_hw_monitor();
+    m.tick(1.0);
+    let _ = m.gpu();
+    let _ = m.temperatures();
+    std::thread::sleep(std::time::Duration::from_millis(1000));
+    m.tick(1.0);
+    match m.hw_monitor() {
+        Some(src) => println!("Hardware monitor: {src} (CPU and motherboard sensors come from it)"),
+        None => println!("Hardware monitor: none (run LibreHardwareMonitor for the CPU die temperature and fans)"),
+    }
+    println!("ACPI thermal zones:");
+    let zones = m.thermal_zones();
+    if zones.is_empty() {
+        println!("  none");
+    }
+    for (name, value, state) in zones {
+        println!("  {name:<40} {value:.1} °C  ({state})");
+    }
+    println!("Temperature sensors:");
+    for s in m.temperatures() {
+        println!("  {:<40} {:.1} °C", s.name, s.value);
+    }
+    let fmt_t = |t: Option<f64>| t.map(|t| format!("{t:.1} °C")).unwrap_or("n/a".into());
+    println!("CPU temperature: {}", fmt_t(m.cpu_temperature(false)));
+    match m.gpu() {
+        Some(g) => println!("GPU: load {:.0}%, temperature {}, memory {:.0} MB", g.util, fmt_t(g.temperature), g.mem_used / 1048576.0),
+        None => println!("GPU: none"),
+    }
+    println!("Fans: {}", m.fan_count());
+    for i in 0..m.fan_count() {
+        println!("  fan {i}: {:.0} rpm", m.fan_rpm(i).unwrap_or(0.0));
+    }
+    let b = m.battery();
+    if b.present {
+        println!("Battery: {:.0}%", b.percent);
+        match m.battery_health() {
+            Some(h) => println!(
+                "  design {} mWh, full charge {} mWh, health {:.0}%, cycles {}",
+                h.design_capacity,
+                h.full_capacity,
+                h.percent(),
+                h.cycles.map(|c| c.to_string()).unwrap_or("not reported by the firmware".into())
+            ),
+            None => println!("  health: not available"),
+        }
+    } else {
+        println!("Battery: none");
+    }
 }

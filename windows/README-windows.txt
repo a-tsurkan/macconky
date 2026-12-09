@@ -15,11 +15,14 @@ Config search order:
 Command line (winconky --help):
   -o            print to the console instead of drawing a window
   -s FILE.png   render the widget to a PNG and exit
-  --sensors     list temperature sensors and fans
+  --sensors     list every sensor WinConky can read (temperatures, fans, GPU, battery) and its source
 
-Windows does not let ordinary programs read CPU core temperatures and fan speeds: WinConky shows
-ACPI thermal zones (when the firmware provides them) and the GPU temperature / fan from the
-graphics driver. A dash means there is no sensor.
+Windows does not let ordinary programs read the CPU die temperature or motherboard fans. When
+LibreHardwareMonitor (or OpenHardwareMonitor) is running, WinConky takes the CPU, GPU and fan
+sensors from it. Without it: ACPI thermal zones (when the firmware provides them; a zone that
+shows the same number for three minutes is a firmware constant and is ignored) and the GPU
+temperature / fan from the graphics driver. A dash means there is no sensor. Battery cycles are
+shown only when the firmware reports them.
 
 SmartScreen may warn about an unknown publisher (the binary is not signed):
 More info -> Run anyway.
