@@ -52,6 +52,8 @@ struct State {
     sensors: Vec<HwSensor>,
     source: Option<&'static str>,
     updated: Option<Instant>,
+    /// root\WMI BatteryCycleCount: the battery class driver's own WMI data, read once a minute.
+    battery_cycles: Option<u32>,
 }
 
 pub struct Lhm {
@@ -81,6 +83,11 @@ impl Lhm {
     pub fn source(&self) -> Option<&'static str> {
         let st = self.state.lock().unwrap();
         if st.sensors.is_empty() { None } else { st.source }
+    }
+
+    /// Charge cycles from the battery driver's WMI class, when it reports them.
+    pub fn battery_cycles(&self) -> Option<u32> {
+        self.state.lock().unwrap().battery_cycles
     }
 
     /// Blocks up to `timeout` for the first poll (used by `--sensors`).
@@ -134,7 +141,16 @@ fn poll(state: Arc<Mutex<State>>) {
     }
     let mut conn: Option<(IWbemServices, &'static str)> = None;
     let mut next_connect = Instant::now();
+    let mut next_battery = Instant::now();
     loop {
+        if Instant::now() >= next_battery {
+            next_battery = Instant::now() + Duration::from_secs(60);
+            let cycles = unsafe { connect("ROOT\\WMI") }.and_then(|svc| unsafe {
+                objects(&svc, "SELECT CycleCount FROM BatteryCycleCount")
+                    .map(|v| v.iter().filter_map(|o| get_number(o, "CycleCount")).filter(|c| *c > 0.0 && *c < 100000.0).fold(0.0, f64::max))
+            });
+            state.lock().unwrap().battery_cycles = cycles.filter(|c| *c > 0.0).map(|c| c as u32);
+        }
         if conn.is_none() && Instant::now() >= next_connect {
             conn = NAMESPACES.iter().find_map(|(ns, name)| unsafe { connect(ns) }.map(|s| (s, *name)));
             // The monitor may be started later: look again in a while.
@@ -179,14 +195,26 @@ unsafe fn connect(namespace: &str) -> Option<IWbemServices> {
 }
 
 unsafe fn query(svc: &IWbemServices) -> Option<Vec<HwSensor>> {
+    let objs = unsafe { objects(svc, "SELECT Identifier, Name, SensorType, Value FROM Sensor")? };
+    Some(
+        objs.iter()
+            .filter_map(|o| unsafe {
+                Some(HwSensor {
+                    identifier: get_string(o, "Identifier")?,
+                    name: get_string(o, "Name")?,
+                    kind: get_string(o, "SensorType")?,
+                    value: get_number(o, "Value")?,
+                })
+            })
+            .collect(),
+    )
+}
+
+/// Every object a WQL query returns; None when the query fails (no such namespace or class).
+unsafe fn objects(svc: &IWbemServices, wql: &str) -> Option<Vec<IWbemClassObject>> {
     unsafe {
         let en = svc
-            .ExecQuery(
-                &BSTR::from("WQL"),
-                &BSTR::from("SELECT Identifier, Name, SensorType, Value FROM Sensor"),
-                WBEM_FLAG_FORWARD_ONLY | WBEM_FLAG_RETURN_IMMEDIATELY,
-                None,
-            )
+            .ExecQuery(&BSTR::from("WQL"), &BSTR::from(wql), WBEM_FLAG_FORWARD_ONLY | WBEM_FLAG_RETURN_IMMEDIATELY, None)
             .ok()?;
         let mut out = Vec::new();
         loop {
@@ -196,14 +224,7 @@ unsafe fn query(svc: &IWbemServices) -> Option<Vec<HwSensor>> {
             if hr.is_err() {
                 return if out.is_empty() { None } else { Some(out) };
             }
-            for o in objs.iter().take(n as usize).flatten() {
-                let (Some(identifier), Some(name), Some(kind), Some(value)) =
-                    (get_string(o, "Identifier"), get_string(o, "Name"), get_string(o, "SensorType"), get_number(o, "Value"))
-                else {
-                    continue;
-                };
-                out.push(HwSensor { identifier, name, kind, value });
-            }
+            out.extend(objs.into_iter().take(n as usize).flatten());
             if n == 0 || hr != windows::Win32::Foundation::S_OK {
                 // S_FALSE: fewer objects than asked, the enumeration is over.
                 break;
@@ -211,6 +232,31 @@ unsafe fn query(svc: &IWbemServices) -> Option<Vec<HwSensor>> {
         }
         Some(out)
     }
+}
+
+/// For `--report`: the listed properties of every object of a WQL query, one line per object.
+/// Runs on its own thread, so COM is set up the way WMI wants whatever the caller's thread is.
+pub fn dump(namespace: &'static str, wql: &'static str, props: &'static [&'static str]) -> Result<Vec<String>, String> {
+    std::thread::spawn(move || unsafe {
+        let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
+        let svc = connect(namespace).ok_or_else(|| format!("no WMI namespace {namespace}"))?;
+        let objs = objects(&svc, wql).ok_or_else(|| "query failed (class not provided here)".to_string())?;
+        Ok(objs
+            .iter()
+            .map(|o| {
+                props
+                    .iter()
+                    .map(|p| {
+                        let v = get_string(o, p).or_else(|| get_number(o, p).map(|x| x.to_string())).unwrap_or("-".into());
+                        format!("{p}={v}")
+                    })
+                    .collect::<Vec<_>>()
+                    .join("  ")
+            })
+            .collect())
+    })
+    .join()
+    .unwrap_or_else(|_| Err("WMI thread failed".into()))
 }
 
 unsafe fn get_variant(o: &IWbemClassObject, name: &str) -> Option<VARIANT> {
@@ -237,7 +283,14 @@ unsafe fn get_number(o: &IWbemClassObject, name: &str) -> Option<f64> {
         let r = match inner.vt {
             VT_R4 => Some(inner.Anonymous.fltVal as f64),
             VT_R8 => Some(inner.Anonymous.dblVal),
-            VT_I4 => Some(inner.Anonymous.lVal as f64),
+            VT_I4 | VT_INT => Some(inner.Anonymous.lVal as f64),
+            VT_UI4 | VT_UINT => Some(inner.Anonymous.ulVal as f64),
+            VT_I2 => Some(inner.Anonymous.iVal as f64),
+            VT_UI2 => Some(inner.Anonymous.uiVal as f64),
+            VT_UI1 => Some(inner.Anonymous.bVal as f64),
+            VT_I8 => Some(inner.Anonymous.llVal as f64),
+            VT_UI8 => Some(inner.Anonymous.ullVal as f64),
+            VT_BOOL => Some(if inner.Anonymous.boolVal.0 != 0 { 1.0 } else { 0.0 }),
             _ => None,
         };
         let _ = VariantClear(&mut v);

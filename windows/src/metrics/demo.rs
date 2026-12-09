@@ -172,14 +172,24 @@ impl Monitor {
             media_errors: 0.0,
         })
     }
+    pub fn gpus(&mut self) -> Vec<GpuInfo> {
+        vec![
+            GpuInfo {
+                util: wave(self.t, 12.0, 2.0, 35.0),
+                mem_used: 1.2e9,
+                mem_total: 6.0e9,
+                temperature: Some(wave(self.t, 30.0, 44.0, 52.0)),
+                fan_rpm: Some(0.0),
+                name: "GeForce RTX 3060 Laptop".into(),
+            },
+            GpuInfo { util: 6.0, mem_used: 0.6e9, mem_total: 16.0e9, temperature: None, fan_rpm: None, name: "Intel UHD Graphics".into() },
+        ]
+    }
     pub fn gpu(&mut self) -> Option<GpuInfo> {
-        Some(GpuInfo {
-            util: wave(self.t, 12.0, 2.0, 35.0),
-            mem_used: 1.2e9,
-            temperature: Some(wave(self.t, 30.0, 44.0, 52.0)),
-            fan_rpm: Some(0.0),
-            name: "AMD Radeon 780M".into(),
-        })
+        self.gpus().into_iter().next()
+    }
+    pub fn gpu_at(&mut self, i: usize) -> Option<GpuInfo> {
+        self.gpus().into_iter().nth(i)
     }
     pub fn cpu_temperature(&mut self, _max: bool) -> Option<f64> {
         Some(wave(self.t, 25.0, 48.0, 66.0))
@@ -200,6 +210,9 @@ impl Monitor {
         None
     }
     pub fn wait_hw_monitor(&self) {}
+    pub fn report(&mut self) -> String {
+        "demo metrics: --report reads real hardware on Windows only\n".into()
+    }
     pub fn fan_count(&mut self) -> usize {
         1
     }

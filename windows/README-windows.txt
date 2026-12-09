@@ -16,6 +16,7 @@ Command line (winconky --help):
   -o            print to the console instead of drawing a window
   -s FILE.png   render the widget to a PNG and exit
   --sensors     list every sensor WinConky can read (temperatures, fans, GPU, battery) and its source
+  --report      dump everything the machine reports, raw: .\winconky.exe --report > report.txt
 
 Windows does not let ordinary programs read the CPU die temperature or motherboard fans. When
 LibreHardwareMonitor (or OpenHardwareMonitor) is running, WinConky takes the CPU, GPU and fan

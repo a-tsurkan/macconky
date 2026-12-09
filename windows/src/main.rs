@@ -41,6 +41,7 @@ Usage: winconky [options]
       --snapshot-samples N  samples to collect before a snapshot (fills graphs)
       --snapshot-scale F  pixel scale of the snapshot (default 2)
       --sensors           list temperature sensors and fans and exit
+      --report            dump everything the machine reports (GPU, battery, sensors, Wi-Fi) and exit
   -v, -V, --version       print version
   -h, --help              this help
 ";
@@ -81,6 +82,10 @@ fn parse_options() -> Options {
             }
             "--sensors" => {
                 print_sensors();
+                std::process::exit(0)
+            }
+            "--report" => {
+                print!("{}", metrics::Monitor::new().report());
                 std::process::exit(0)
             }
             "-v" | "-V" | "--version" => {

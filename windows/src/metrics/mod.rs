@@ -118,6 +118,7 @@ pub struct SsdHealth {
 pub struct GpuInfo {
     pub util: f64,
     pub mem_used: f64,
+    pub mem_total: f64,
     pub temperature: Option<f64>,
     pub fan_rpm: Option<f64>,
     pub name: String,

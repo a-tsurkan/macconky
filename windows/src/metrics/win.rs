@@ -391,6 +391,9 @@ impl Pdh {
 struct GpuAdapter {
     handle: u32,
     luid: LUID,
+    name: String,
+    /// HybridDiscrete: the dGPU of a laptop with switchable graphics.
+    discrete: bool,
     fan_seen: bool,
     fan_max: f64,
     /// Per-node (engine) running time, 100 ns units, at `sampled`: GPU load the way Task Manager
@@ -450,7 +453,7 @@ pub struct Monitor {
     wlan: Option<HANDLE>,
     wifi_cache: (Option<Instant>, Option<WifiInfo>),
     gpus: Option<Vec<GpuAdapter>>,
-    gpu_cached: (u64, Option<GpuInfo>),
+    gpu_cached: (u64, Vec<GpuInfo>),
     zones: HashMap<String, Zone>,
     zones_tick: u64,
     lhm: super::lhm::Lhm,
@@ -503,7 +506,7 @@ impl Monitor {
             wlan: None,
             wifi_cache: (None, None),
             gpus: None,
-            gpu_cached: (u64::MAX, None),
+            gpu_cached: (u64::MAX, Vec::new()),
             zones: HashMap::new(),
             zones_tick: u64::MAX,
             lhm: super::lhm::Lhm::start(),
@@ -1172,10 +1175,23 @@ impl Monitor {
 
     pub fn battery_health(&mut self) -> Option<BatteryHealth> {
         if self.bat_health.0.is_some_and(|t| t.elapsed().as_secs() < 60) {
-            return self.bat_health.1.clone();
+            let mut h = self.bat_health.1.clone();
+            if let Some(b) = h.as_mut() {
+                if b.cycles.is_none() {
+                    b.cycles = self.lhm.battery_cycles();
+                }
+            }
+            return h;
         }
-        let h = query_battery_health();
+        let mut h = query_battery_health();
         self.bat_health = (Some(Instant::now()), h.clone());
+        // Cycles the IOCTL leaves at 0 may still be in the driver's WMI data (polled in the
+        // background, so it is asked every time rather than cached with the rest).
+        if let Some(b) = h.as_mut() {
+            if b.cycles.is_none() {
+                b.cycles = self.lhm.battery_cycles();
+            }
+        }
         h
     }
 
@@ -1202,9 +1218,18 @@ impl Monitor {
                     e.pAdapters = infos.as_mut_ptr();
                     if D3DKMTEnumAdapters2(&mut e).0 >= 0 {
                         for a in infos.iter().take(e.NumAdapters as usize) {
+                            let kind = adapter_type(a.hAdapter).unwrap_or(1);
+                            let name = adapter_name(a.hAdapter).unwrap_or_default();
+                            // Microsoft Basic Render Driver, display-only adapters (DisplayLink, …).
+                            let software = kind & 0x4 != 0 || name.contains("Basic Render") || name.contains("Basic Display");
+                            if software || kind & 0x1 == 0 {
+                                continue;
+                            }
                             list.push(GpuAdapter {
                                 handle: a.hAdapter,
                                 luid: a.AdapterLuid,
+                                name,
+                                discrete: kind & 0x10 != 0,
                                 fan_seen: false,
                                 fan_max: 0.0,
                                 nodes: Vec::new(),
@@ -1232,61 +1257,102 @@ impl Monitor {
     }
 
     /// Running time of every engine (node) of an adapter, in 100 ns units.
-    fn node_times(luid: LUID) -> Option<Vec<i64>> {
-        unsafe {
-            let mut q = D3DKMT_QUERYSTATISTICS { Type: D3DKMT_QUERYSTATISTICS_ADAPTER, AdapterLuid: luid, ..Default::default() };
-            if D3DKMTQueryStatistics(&q).0 < 0 {
-                return None;
-            }
-            let count = q.QueryResult.AdapterInformation.NodeCount;
-            if count == 0 || count > 256 {
-                return None;
-            }
-            let mut out = Vec::with_capacity(count as usize);
-            for node in 0..count {
-                q = D3DKMT_QUERYSTATISTICS { Type: D3DKMT_QUERYSTATISTICS_NODE, AdapterLuid: luid, ..Default::default() };
+    fn node_times(luid: LUID, nodes: u32) -> Vec<i64> {
+        (0..nodes.min(256))
+            .map(|node| unsafe {
+                let mut q = D3DKMT_QUERYSTATISTICS { Type: D3DKMT_QUERYSTATISTICS_NODE, AdapterLuid: luid, ..Default::default() };
                 q.Anonymous.QueryNode = D3DKMT_QUERYSTATISTICS_QUERY_NODE { NodeId: node };
-                let t = if D3DKMTQueryStatistics(&q).0 >= 0 { q.QueryResult.NodeInformation.GlobalInformation.RunningTime } else { 0 };
-                out.push(t);
-            }
-            Some(out)
-        }
+                if D3DKMTQueryStatistics(&q).0 >= 0 { q.QueryResult.NodeInformation.GlobalInformation.RunningTime } else { 0 }
+            })
+            .collect()
     }
 
-    /// GPU load from the kernel's per-engine statistics: the busiest engine of the busiest
-    /// adapter, as in Task Manager. Needs no performance counters and works for every WDDM GPU.
-    fn gpu_load_d3dkmt(&mut self) -> Option<f64> {
+    /// Video memory in use and its size, from the kernel's per-segment statistics (as System
+    /// Informer reads it): dedicated VRAM for a discrete GPU; for an integrated one, whose
+    /// "dedicated" segment is a small BIOS carve-out, the shared system memory it uses.
+    fn video_memory(luid: LUID, segments: u32) -> (f64, f64) {
+        let (mut ded_used, mut ded_total, mut sh_used, mut sh_total) = (0u64, 0u64, 0u64, 0u64);
+        for seg in 0..segments.min(64) {
+            unsafe {
+                let mut q = D3DKMT_QUERYSTATISTICS { Type: D3DKMT_QUERYSTATISTICS_SEGMENT, AdapterLuid: luid, ..Default::default() };
+                q.Anonymous.QuerySegment = D3DKMT_QUERYSTATISTICS_QUERY_SEGMENT { SegmentId: seg };
+                if D3DKMTQueryStatistics(&q).0 < 0 {
+                    continue;
+                }
+                let si = q.QueryResult.SegmentInformation;
+                if si.Aperture != 0 {
+                    sh_used += si.BytesResident;
+                    sh_total += si.CommitLimit;
+                } else {
+                    ded_used += si.BytesResident;
+                    ded_total += si.CommitLimit;
+                }
+            }
+        }
+        if ded_total >= 512 << 20 { (ded_used as f64, ded_total as f64) } else { (sh_used as f64, sh_total as f64) }
+    }
+
+    /// Every GPU, the main one first: the discrete GPU of a hybrid laptop, else the one with the
+    /// most video memory. Load is the busiest engine, as in Task Manager.
+    pub fn gpus(&mut self) -> Vec<GpuInfo> {
+        if self.gpu_cached.0 == self.tick {
+            return self.gpu_cached.1.clone();
+        }
         let now = Instant::now();
-        let mut best: Option<f64> = None;
-        for ad in self.adapters().iter_mut() {
-            let Some(times) = Self::node_times(ad.luid) else { continue };
+        let mut out: Vec<(bool, GpuInfo)> = Vec::new();
+        let count = self.adapters().len();
+        for i in 0..count {
+            let ad = &mut self.adapters()[i];
+            let (luid, handle) = (ad.luid, ad.handle);
+            let q = D3DKMT_QUERYSTATISTICS { Type: D3DKMT_QUERYSTATISTICS_ADAPTER, AdapterLuid: luid, ..Default::default() };
+            let (nodes, segments) = if unsafe { D3DKMTQueryStatistics(&q) }.0 >= 0 {
+                let a = unsafe { q.QueryResult.AdapterInformation };
+                (a.NodeCount, a.NbSegments)
+            } else {
+                (0, 0)
+            };
+            let times = Self::node_times(luid, nodes);
+            let mut util = None;
             if let Some(prev_t) = ad.sampled {
                 let dt = now.duration_since(prev_t).as_secs_f64() * 1e7;
-                if dt > 0.0 && ad.nodes.len() == times.len() {
-                    let busiest = times
-                        .iter()
-                        .zip(&ad.nodes)
-                        .map(|(t, p)| (t - p).max(0) as f64 / dt * 100.0)
-                        .fold(0.0, f64::max)
-                        .min(100.0);
-                    best = Some(best.map_or(busiest, |b| b.max(busiest)));
+                if dt > 0.0 && ad.nodes.len() == times.len() && !times.is_empty() {
+                    util = Some(
+                        times.iter().zip(&ad.nodes).map(|(t, p)| (t - p).max(0) as f64 / dt * 100.0).fold(0.0, f64::max).min(100.0),
+                    );
                 }
             }
             ad.nodes = times;
             ad.sampled = Some(now);
+            let (mem_used, mem_total) = Self::video_memory(luid, segments);
+            let mut temperature = None;
+            let mut fan_rpm = None;
+            if let Some(pd) = Self::perf_data(handle) {
+                // Deci-degrees Celsius; drivers without a sensor report 0.
+                if pd.Temperature > 0 && pd.Temperature < 1500 {
+                    temperature = Some(pd.Temperature as f64 / 10.0);
+                }
+                if pd.FanRPM > 0 && pd.FanRPM < 20000 {
+                    ad.fan_seen = true;
+                    ad.fan_max = ad.fan_max.max(pd.FanRPM as f64);
+                }
+                if ad.fan_seen {
+                    fan_rpm = Some(pd.FanRPM as f64);
+                }
+            }
+            let info = GpuInfo { util: util.unwrap_or(0.0), mem_used, mem_total, temperature, fan_rpm, name: short_gpu_name(&ad.name) };
+            out.push((ad.discrete, info));
         }
-        best
-    }
-
-    pub fn gpu(&mut self) -> Option<GpuInfo> {
-        if self.gpu_cached.0 == self.tick {
-            return self.gpu_cached.1.clone();
+        out.sort_by(|a, b| b.0.cmp(&a.0).then(b.1.mem_total.total_cmp(&a.1.mem_total)));
+        let mut list: Vec<GpuInfo> = out.into_iter().map(|x| x.1).collect();
+        // No kernel statistics: Task Manager's counters, then the hardware monitor.
+        if let Some(first) = list.first_mut() {
+            if first.temperature.is_none() {
+                first.temperature = self.lhm.gpu_temperature();
+            }
         }
-        let mut util = self.gpu_load_d3dkmt();
-        let mut mem = 0.0;
-        if let Some(p) = self.pdh.as_mut() {
-            if util.is_none() {
-                // Task Manager: per engine, the sum over processes; the GPU is the busiest engine.
+        if list.iter().all(|g| g.util == 0.0) {
+            let mut util = None;
+            if let Some(p) = self.pdh.as_mut() {
                 let mut engines: HashMap<String, f64> = HashMap::new();
                 for (name, v) in p.array("\\GPU Engine(*)\\Utilization Percentage") {
                     let key = name.split("_luid_").nth(1).unwrap_or(&name).to_string();
@@ -1296,43 +1362,20 @@ impl Monitor {
                     util = Some(engines.values().cloned().fold(0.0, f64::max).min(100.0));
                 }
             }
-            mem = p.array("\\GPU Adapter Memory(*)\\Dedicated Usage").iter().map(|x| x.1).sum();
-        }
-        if util.is_none() {
-            util = self.lhm.gpu_load();
-        }
-        let mut temp: Option<f64> = None;
-        let mut fan: Option<f64> = None;
-        let handles: Vec<u32> = self.adapters().iter().map(|a| a.handle).collect();
-        for (i, h) in handles.iter().enumerate() {
-            if let Some(pd) = Self::perf_data(*h) {
-                // Deci-degrees Celsius; drivers without a sensor report 0.
-                if pd.Temperature > 0 && pd.Temperature < 1500 {
-                    let t = pd.Temperature as f64 / 10.0;
-                    temp = Some(temp.map_or(t, |x: f64| x.max(t)));
-                }
-                let ad = &mut self.adapters()[i];
-                if pd.FanRPM > 0 && pd.FanRPM < 20000 {
-                    ad.fan_seen = true;
-                    ad.fan_max = ad.fan_max.max(pd.FanRPM as f64);
-                }
-                if ad.fan_seen {
-                    fan = Some(fan.unwrap_or(0.0).max(pd.FanRPM as f64));
-                }
+            if let (Some(first), Some(u)) = (list.first_mut(), util.or_else(|| self.lhm.gpu_load())) {
+                first.util = u;
             }
         }
-        if temp.is_none() {
-            temp = self.lhm.gpu_temperature();
-        }
-        // An adapter is there (the load is known, if only after the second sample): show it.
-        let has_gpu = !self.adapters().is_empty();
-        let info = if util.is_none() && temp.is_none() && !has_gpu {
-            None
-        } else {
-            Some(GpuInfo { util: util.unwrap_or(0.0), mem_used: mem, temperature: temp, fan_rpm: fan, name: String::new() })
-        };
-        self.gpu_cached = (self.tick, info.clone());
-        info
+        self.gpu_cached = (self.tick, list.clone());
+        list
+    }
+
+    pub fn gpu(&mut self) -> Option<GpuInfo> {
+        self.gpus().into_iter().next()
+    }
+
+    pub fn gpu_at(&mut self, i: usize) -> Option<GpuInfo> {
+        self.gpus().into_iter().nth(i)
     }
 
     /// ACPI thermal zones, in °C, with the time each was first seen and whether it ever moved.
@@ -1523,6 +1566,64 @@ impl Monitor {
 
 /// "13th Gen Intel(R) Core(TM) i7-13700K", "AMD Ryzen 7 5800X 8-Core Processor",
 /// "Intel(R) Core(TM) i5-8250U CPU @ 1.60GHz" -> "Intel Core i7-13700K", "AMD Ryzen 7 5800X", "Intel Core i5-8250U".
+/// D3DKMT_ADAPTERTYPE bits: 0x1 render, 0x4 software, 0x10 hybrid discrete, 0x20 hybrid integrated.
+fn adapter_type(handle: u32) -> Option<u32> {
+    let mut t = D3DKMT_ADAPTERTYPE::default();
+    let mut q = D3DKMT_QUERYADAPTERINFO {
+        hAdapter: handle,
+        Type: KMTQAITYPE_ADAPTERTYPE,
+        pPrivateDriverData: &mut t as *mut _ as *mut c_void,
+        PrivateDriverDataSize: std::mem::size_of::<D3DKMT_ADAPTERTYPE>() as u32,
+    };
+    if unsafe { D3DKMTQueryAdapterInfo(&mut q) }.0 >= 0 { Some(unsafe { t.Anonymous.Value }) } else { None }
+}
+
+/// The adapter's marketing name, as Device Manager shows it.
+fn adapter_name(handle: u32) -> Option<String> {
+    let mut r = Box::<D3DKMT_ADAPTERREGISTRYINFO>::default();
+    let mut q = D3DKMT_QUERYADAPTERINFO {
+        hAdapter: handle,
+        Type: KMTQAITYPE_ADAPTERREGISTRYINFO,
+        pPrivateDriverData: &mut *r as *mut _ as *mut c_void,
+        PrivateDriverDataSize: std::mem::size_of::<D3DKMT_ADAPTERREGISTRYINFO>() as u32,
+    };
+    if unsafe { D3DKMTQueryAdapterInfo(&mut q) }.0 >= 0 {
+        let n = from_wide(&r.AdapterString);
+        if !n.trim().is_empty() {
+            return Some(n.trim().to_string());
+        }
+    }
+    let mut d = Box::<D3DKMT_DRIVER_DESCRIPTION>::default();
+    let mut q = D3DKMT_QUERYADAPTERINFO {
+        hAdapter: handle,
+        Type: KMTQAITYPE_DRIVER_DESCRIPTION,
+        pPrivateDriverData: &mut *d as *mut _ as *mut c_void,
+        PrivateDriverDataSize: std::mem::size_of::<D3DKMT_DRIVER_DESCRIPTION>() as u32,
+    };
+    if unsafe { D3DKMTQueryAdapterInfo(&mut q) }.0 >= 0 {
+        let n = from_wide(&d.DriverDescription);
+        if !n.trim().is_empty() {
+            return Some(n.trim().to_string());
+        }
+    }
+    None
+}
+
+/// "NVIDIA GeForce RTX 3060 Laptop GPU" → "GeForce RTX 3060 Laptop",
+/// "Intel(R) UHD Graphics" → "Intel UHD Graphics", "AMD Radeon(TM) 780M Graphics" → "Radeon 780M Graphics".
+fn short_gpu_name(raw: &str) -> String {
+    let mut s = raw.replace("(R)", "").replace("(TM)", "").replace("(tm)", "");
+    for prefix in ["NVIDIA ", "AMD "] {
+        if let Some(rest) = s.strip_prefix(prefix) {
+            s = rest.to_string();
+        }
+    }
+    if let Some(rest) = s.strip_suffix(" Laptop GPU") {
+        s = format!("{rest} Laptop");
+    }
+    s.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
 fn short_cpu_name(raw: &str) -> String {
     let mut s = raw.replace("(R)", "").replace("(r)", "").replace("(TM)", "").replace("(tm)", "");
     if let Some(i) = s.find(" @ ") {
@@ -1691,7 +1792,7 @@ fn network_name(adapter: &GUID) -> Option<String> {
             if conns.Next(&mut item, Some(&mut fetched)).is_err() || fetched == 0 {
                 return None;
             }
-            let Some(c) = item[0].take() else { return None };
+            let c = item[0].take()?;
             if c.GetAdapterId().ok().as_ref() == Some(adapter) {
                 let name = c.GetNetwork().ok()?.GetName().ok()?;
                 let name = String::from_utf16_lossy(&name);
@@ -1703,12 +1804,13 @@ fn network_name(adapter: &GUID) -> Option<String> {
 
 // ---- battery
 
-fn query_battery_health() -> Option<BatteryHealth> {
-    // Every battery the system has (some laptops have two, and the first interface is not always
-    // the system battery): capacities add up, cycles are the most worn one's.
-    let mut all: Vec<BatteryHealth> = Vec::new();
+/// Device paths of every battery interface (GUID_DEVICE_BATTERY).
+fn battery_paths() -> Vec<String> {
+    let mut out = Vec::new();
     unsafe {
-        let info = SetupDiGetClassDevsW(Some(&GUID_DEVCLASS_BATTERY), PCWSTR::null(), None, DIGCF_PRESENT | DIGCF_DEVICEINTERFACE).ok()?;
+        let Ok(info) = SetupDiGetClassDevsW(Some(&GUID_DEVCLASS_BATTERY), PCWSTR::null(), None, DIGCF_PRESENT | DIGCF_DEVICEINTERFACE) else {
+            return out;
+        };
         for index in 0..8u32 {
             let mut did = SP_DEVICE_INTERFACE_DATA { cbSize: std::mem::size_of::<SP_DEVICE_INTERFACE_DATA>() as u32, ..Default::default() };
             if SetupDiEnumDeviceInterfaces(info, None, &GUID_DEVCLASS_BATTERY, index, &mut did).is_err() {
@@ -1725,14 +1827,18 @@ fn query_battery_health() -> Option<BatteryHealth> {
             if SetupDiGetDeviceInterfaceDetailW(info, &did, Some(detail), need, None, None).is_ok() {
                 let path_ptr = std::ptr::addr_of!((*detail).DevicePath) as *const u16;
                 let len = (0..).take_while(|&i| *path_ptr.add(i) != 0).count();
-                let path = String::from_utf16_lossy(std::slice::from_raw_parts(path_ptr, len));
-                if let Some(h) = battery_from_device(&path) {
-                    all.push(h);
-                }
+                out.push(String::from_utf16_lossy(std::slice::from_raw_parts(path_ptr, len)));
             }
         }
         let _ = SetupDiDestroyDeviceInfoList(info);
     }
+    out
+}
+
+fn query_battery_health() -> Option<BatteryHealth> {
+    // Every battery the system has (some laptops have two, and the first interface is not always
+    // the system battery): capacities add up, cycles are the most worn one's.
+    let all: Vec<BatteryHealth> = battery_paths().iter().filter_map(|p| battery_from_device(p)).collect();
     let first = all.first()?.clone();
     Some(BatteryHealth {
         design_capacity: all.iter().map(|h| h.design_capacity).sum(),
@@ -1869,4 +1975,235 @@ pub fn font_files() -> Vec<(String, std::path::PathBuf)> {
         }
     }
     out
+}
+
+// ---- --report: raw data, to see what a given machine provides
+
+fn battery_string(h: HANDLE, tag: u32, level: BATTERY_QUERY_INFORMATION_LEVEL) -> String {
+    let q = BATTERY_QUERY_INFORMATION { BatteryTag: tag, InformationLevel: level, AtRate: 0 };
+    let mut buf = [0u8; 512];
+    match ioctl(h, IOCTL_BATTERY_QUERY_INFORMATION, as_bytes(&q), &mut buf) {
+        Some(n) => {
+            let w: Vec<u16> = buf[..n.min(512)].chunks_exact(2).map(|c| u16::from_le_bytes([c[0], c[1]])).collect();
+            from_wide(&w)
+        }
+        None => format!("(error {})", unsafe { GetLastError().0 }),
+    }
+}
+
+fn battery_raw(path: &str) -> Vec<String> {
+    let mut out = vec![format!("device {path}")];
+    let Some(h) = open_device(path, 0x8000_0000 | 0x4000_0000) else {
+        out.push(format!("  open failed (error {})", unsafe { GetLastError().0 }));
+        return out;
+    };
+    let mut tag_out = [0u8; 4];
+    let tag = ioctl(h, IOCTL_BATTERY_QUERY_TAG, &0u32.to_le_bytes(), &mut tag_out).map(|_| u32::from_le_bytes(tag_out));
+    match tag.filter(|t| *t != 0) {
+        None => out.push(format!("  no battery tag (error {})", unsafe { GetLastError().0 })),
+        Some(tag) => {
+            let q = BATTERY_QUERY_INFORMATION { BatteryTag: tag, InformationLevel: BatteryInformation, AtRate: 0 };
+            let mut bi = BATTERY_INFORMATION::default();
+            let buf = unsafe { std::slice::from_raw_parts_mut(&mut bi as *mut _ as *mut u8, std::mem::size_of::<BATTERY_INFORMATION>()) };
+            match ioctl(h, IOCTL_BATTERY_QUERY_INFORMATION, as_bytes(&q), buf) {
+                Some(n) => out.push(format!(
+                    "  BATTERY_INFORMATION ({n} bytes): Capabilities=0x{:08x} Technology={} Chemistry={:?} Designed={} FullCharged={} Alert1={} Alert2={} CriticalBias={} CycleCount={}",
+                    bi.Capabilities,
+                    bi.Technology,
+                    String::from_utf8_lossy(&bi.Chemistry),
+                    bi.DesignedCapacity,
+                    bi.FullChargedCapacity,
+                    bi.DefaultAlert1,
+                    bi.DefaultAlert2,
+                    bi.CriticalBias,
+                    bi.CycleCount
+                )),
+                None => out.push(format!("  BatteryInformation failed (error {})", unsafe { GetLastError().0 })),
+            }
+            out.push(format!("  name: {}", battery_string(h, tag, BatteryDeviceName)));
+            out.push(format!("  manufacturer: {}", battery_string(h, tag, BatteryManufactureName)));
+            let qt = BATTERY_QUERY_INFORMATION { BatteryTag: tag, InformationLevel: BatteryTemperature, AtRate: 0 };
+            let mut t = [0u8; 4];
+            match ioctl(h, IOCTL_BATTERY_QUERY_INFORMATION, as_bytes(&qt), &mut t) {
+                Some(_) => out.push(format!("  temperature: {} (tenths of K)", u32::from_le_bytes(t))),
+                None => out.push(format!("  temperature: not reported (error {})", unsafe { GetLastError().0 })),
+            }
+        }
+    }
+    unsafe {
+        let _ = CloseHandle(h);
+    }
+    out
+}
+
+impl Monitor {
+    /// Everything WinConky can read on this machine, raw, for `--report`.
+    pub fn report(&mut self) -> String {
+        use std::fmt::Write;
+        let mut r = String::new();
+        let _ = writeln!(r, "WinConky {} report", crate::eval::APP_VERSION);
+        let _ = writeln!(r, "OS: {} ({})", self.os_name(), self.kernel());
+        let _ = writeln!(r, "CPU: {}", self.cpu_model());
+
+        // Warm-up: rates need two samples, the hardware monitor thread its first poll.
+        self.lhm.wait_first(std::time::Duration::from_secs(3));
+        self.tick(1.0);
+        let _ = self.gpus();
+        let _ = self.temperatures();
+        std::thread::sleep(std::time::Duration::from_millis(1000));
+        self.tick(1.0);
+
+        let _ = writeln!(r, "\n== Machine (WMI)");
+        for (ns, q, p) in [
+            ("ROOT\\CIMV2", "SELECT Manufacturer, Model, SystemFamily FROM Win32_ComputerSystem", &["Manufacturer", "Model", "SystemFamily"][..]),
+            ("ROOT\\CIMV2", "SELECT Name, AdapterRAM, DriverVersion, VideoProcessor FROM Win32_VideoController", &["Name", "AdapterRAM", "DriverVersion", "VideoProcessor"][..]),
+        ] {
+            report_wmi(&mut r, ns, q, p);
+        }
+
+        let _ = writeln!(r, "\n== GPU adapters (D3DKMT)");
+        let list: Vec<(u32, LUID, String, bool)> = self.adapters().iter().map(|a| (a.handle, a.luid, a.name.clone(), a.discrete)).collect();
+        if list.is_empty() {
+            let _ = writeln!(r, "none");
+        }
+        for (handle, luid, name, discrete) in list {
+            let _ = writeln!(
+                r,
+                "{name}: type=0x{:x} discrete={discrete} luid={:08x}:{:08x}",
+                adapter_type(handle).unwrap_or(0),
+                luid.HighPart,
+                luid.LowPart
+            );
+            let q = D3DKMT_QUERYSTATISTICS { Type: D3DKMT_QUERYSTATISTICS_ADAPTER, AdapterLuid: luid, ..Default::default() };
+            let st = unsafe { D3DKMTQueryStatistics(&q) };
+            if st.0 < 0 {
+                let _ = writeln!(r, "  statistics: failed 0x{:08x}", st.0);
+                continue;
+            }
+            let a = unsafe { q.QueryResult.AdapterInformation };
+            let _ = writeln!(r, "  nodes={} segments={}", a.NodeCount, a.NbSegments);
+            for seg in 0..a.NbSegments.min(64) {
+                let mut q = D3DKMT_QUERYSTATISTICS { Type: D3DKMT_QUERYSTATISTICS_SEGMENT, AdapterLuid: luid, ..Default::default() };
+                q.Anonymous.QuerySegment = D3DKMT_QUERYSTATISTICS_QUERY_SEGMENT { SegmentId: seg };
+                if unsafe { D3DKMTQueryStatistics(&q) }.0 >= 0 {
+                    let si = unsafe { q.QueryResult.SegmentInformation };
+                    let _ = writeln!(
+                        r,
+                        "  segment {seg}: aperture={} commit_limit={:.0} MB committed={:.0} MB resident={:.0} MB",
+                        si.Aperture,
+                        si.CommitLimit as f64 / 1048576.0,
+                        si.BytesCommitted as f64 / 1048576.0,
+                        si.BytesResident as f64 / 1048576.0
+                    );
+                }
+            }
+            match Self::perf_data(handle) {
+                Some(pd) => {
+                    let _ = writeln!(r, "  perfdata: temperature={} (deci-°C) fan={} rpm power={}", pd.Temperature, pd.FanRPM, pd.Power);
+                }
+                None => {
+                    let _ = writeln!(r, "  perfdata: not supported by the driver");
+                }
+            }
+        }
+        let _ = writeln!(r, "Parsed:");
+        for (i, g) in self.gpus().iter().enumerate() {
+            let _ = writeln!(
+                r,
+                "  gpu {i}: {} load {:.0}% vram {:.0} / {:.0} MB temp {:?} fan {:?}",
+                g.name,
+                g.util,
+                g.mem_used / 1048576.0,
+                g.mem_total / 1048576.0,
+                g.temperature,
+                g.fan_rpm
+            );
+        }
+
+        let _ = writeln!(r, "\n== Battery (IOCTL)");
+        let paths = battery_paths();
+        if paths.is_empty() {
+            let _ = writeln!(r, "no battery devices");
+        }
+        for p in paths {
+            for line in battery_raw(&p) {
+                let _ = writeln!(r, "{line}");
+            }
+        }
+        let _ = writeln!(r, "Parsed: {:?}", self.battery_health());
+        let _ = writeln!(r, "\n== Battery (WMI)");
+        for (ns, q, p) in [
+            ("ROOT\\WMI", "SELECT InstanceName, CycleCount FROM BatteryCycleCount", &["InstanceName", "CycleCount"][..]),
+            ("ROOT\\WMI", "SELECT InstanceName, DesignedCapacity, DeviceName, ManufactureName, Chemistry FROM BatteryStaticData", &["InstanceName", "DesignedCapacity", "DeviceName", "ManufactureName", "Chemistry"][..]),
+            ("ROOT\\WMI", "SELECT InstanceName, FullChargedCapacity FROM BatteryFullChargedCapacity", &["InstanceName", "FullChargedCapacity"][..]),
+            ("ROOT\\CIMV2", "SELECT Name, DesignCapacity, FullChargeCapacity, EstimatedChargeRemaining, BatteryStatus FROM Win32_Battery", &["Name", "DesignCapacity", "FullChargeCapacity", "EstimatedChargeRemaining", "BatteryStatus"][..]),
+        ] {
+            report_wmi(&mut r, ns, q, p);
+        }
+
+        let _ = writeln!(r, "\n== Temperatures");
+        let _ = writeln!(r, "Hardware monitor: {}", self.lhm.source().unwrap_or("none"));
+        for (name, value, state) in self.thermal_zones() {
+            let _ = writeln!(r, "ACPI {name}: {value:.1} °C ({state})");
+        }
+        report_wmi(&mut r, "ROOT\\WMI", "SELECT InstanceName, CurrentTemperature FROM MSAcpi_ThermalZoneTemperature", &["InstanceName", "CurrentTemperature"]);
+        for s in self.lhm.sensors() {
+            let _ = writeln!(r, "{} {} [{}] = {:.1}", s.identifier, s.name, s.kind, s.value);
+        }
+        let _ = writeln!(r, "Parsed: cpu {:?} gpu {:?}, fans {}", self.cpu_temperature(false), self.gpu_temperature(), self.fan_count());
+
+        let _ = writeln!(r, "\n== Wi-Fi (WLAN API)");
+        unsafe {
+            let mut ver = 0u32;
+            let mut h = HANDLE::default();
+            let e = WlanOpenHandle(2, None, &mut ver, &mut h);
+            if e != 0 {
+                let _ = writeln!(r, "WlanOpenHandle: error {e}");
+            } else {
+                let mut list: *mut WLAN_INTERFACE_INFO_LIST = std::ptr::null_mut();
+                if WlanEnumInterfaces(h, None, &mut list) == 0 && !list.is_null() {
+                    let infos = std::slice::from_raw_parts((*list).InterfaceInfo.as_ptr(), (*list).dwNumberOfItems as usize);
+                    for it in infos {
+                        let mut size = 0u32;
+                        let mut data: *mut c_void = std::ptr::null_mut();
+                        let e = WlanQueryInterface(h, &it.InterfaceGuid, wlan_intf_opcode_current_connection, None, &mut size, &mut data, None);
+                        if !data.is_null() {
+                            WlanFreeMemory(data);
+                        }
+                        let _ = writeln!(
+                            r,
+                            "{}: state={} current_connection={} network={:?} link={:?}",
+                            from_wide(&it.strInterfaceDescription),
+                            it.isState.0,
+                            if e == 0 { "ok".to_string() } else { format!("error {e} (5 = no location access)") },
+                            network_name(&it.InterfaceGuid),
+                            link_speed_mbps(&it.InterfaceGuid)
+                        );
+                    }
+                    WlanFreeMemory(list as *const c_void);
+                }
+                WlanCloseHandle(h, None);
+            }
+        }
+        let _ = writeln!(r, "Parsed: {:?}", self.wifi(""));
+        r
+    }
+}
+
+fn report_wmi(r: &mut String, ns: &'static str, q: &'static str, props: &'static [&'static str]) {
+    use std::fmt::Write;
+    let class = q.rsplit(' ').next().unwrap_or(q);
+    match super::lhm::dump(ns, q, props) {
+        Ok(rows) if rows.is_empty() => {
+            let _ = writeln!(r, "{class}: no objects");
+        }
+        Ok(rows) => {
+            for row in rows {
+                let _ = writeln!(r, "{class}: {row}");
+            }
+        }
+        Err(e) => {
+            let _ = writeln!(r, "{class}: {e}");
+        }
+    }
 }

@@ -852,7 +852,10 @@ impl Evaluator {
             "cputemp" | "acpitemp" | "hwmon" | "platform" | "ibm_temps" | "cputemp_max" => {
                 text!(fmt_temp(self.mon.cpu_temperature(at == "max" || name == "cputemp_max")))
             }
-            "gputemp" | "gputemp_max" => text!(fmt_temp(self.mon.gpu_temperature())),
+            "gputemp" | "gputemp_max" => {
+                let i = int_arg(at).unwrap_or(0).max(0) as usize;
+                text!(fmt_temp(self.mon.gpu_at(i).and_then(|g| g.temperature)))
+            }
             "cputempbar" | "gputempbar" => {
                 let g = self.bar_args(at);
                 let t = if name == "cputempbar" { self.mon.cpu_temperature(false) } else { self.mon.gpu_temperature() };
@@ -920,7 +923,32 @@ impl Evaluator {
             }
 
             // ---- GPU
-            "gpu" | "gpu_util" => text!(self.mon.gpu().map(|g| self.fmt().percent(g.util)).unwrap_or("N/A".into())),
+            // Text variables take a GPU number: 0 (default) is the main GPU, 1 the next (the
+            // integrated one on a laptop with switchable graphics).
+            "gpu" | "gpu_util" => {
+                let i = int_arg(at).unwrap_or(0).max(0) as usize;
+                text!(self.mon.gpu_at(i).map(|g| self.fmt().percent(g.util)).unwrap_or("N/A".into()))
+            }
+            "gpu_name" => text!(self.mon.gpu_at(int_arg(at).unwrap_or(0).max(0) as usize).map(|g| g.name).filter(|n| !n.is_empty()).unwrap_or("N/A".into())),
+            "gpu_count" => text!(self.mon.gpus().len().to_string()),
+            "gpu_mem_total" | "gpu_memmax" => {
+                let i = int_arg(at).unwrap_or(0).max(0) as usize;
+                text!(self.mon.gpu_at(i).filter(|g| g.mem_total > 0.0).map(|g| self.fmt().human(g.mem_total)).unwrap_or("N/A".into()))
+            }
+            "gpu_memperc" => {
+                let i = int_arg(at).unwrap_or(0).max(0) as usize;
+                text!(self
+                    .mon
+                    .gpu_at(i)
+                    .filter(|g| g.mem_total > 0.0)
+                    .map(|g| self.fmt().percent(g.mem_used / g.mem_total * 100.0))
+                    .unwrap_or("N/A".into()))
+            }
+            "gpu_membar" => {
+                let g = self.bar_args(at);
+                let frac = self.mon.gpu().filter(|x| x.mem_total > 0.0).map(|x| x.mem_used / x.mem_total).unwrap_or(0.0);
+                out.push(Elem::Bar(frac, g.w, g.h));
+            }
             "gpubar" => {
                 let g = self.bar_args(at);
                 out.push(Elem::Bar(self.mon.gpu().map(|x| x.util).unwrap_or(0.0) / 100.0, g.w, g.h));
@@ -934,7 +962,10 @@ impl Evaluator {
                 let val = self.mon.gpu().map(|x| x.util).unwrap_or(0.0);
                 out.push(self.graph(v, val, &g, Some(100.0)));
             }
-            "gpu_mem" => text!(self.mon.gpu().map(|g| self.fmt().human(g.mem_used)).unwrap_or("N/A".into())),
+            "gpu_mem" => {
+                let i = int_arg(at).unwrap_or(0).max(0) as usize;
+                text!(self.mon.gpu_at(i).filter(|g| g.mem_total > 0.0).map(|g| self.fmt().human(g.mem_used)).unwrap_or("N/A".into()))
+            }
 
             // ---- memory
             "mem" | "memwithbuffers" | "memactive" => text!(self.fmt().human(self.mon.memory().used)),

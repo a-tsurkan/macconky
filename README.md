@@ -74,6 +74,12 @@ make autostart  # запуск при входе в систему (LaunchAgent)
   и Unix-имена (`en0`, `wlan0` → Wi-Fi, `eth0` → Ethernet);
 - `${vol_* C:}`, `${fs_* C:}` — буквы дисков (`/` — системный диск); `${volumes}` перечисляет все диски;
 - `${windows_version}` («Windows 11 24H2»), `${bluetooth_status}`, `${if_bluetooth}`, `${memcommit}`;
+- GPU: `${gpu_name}`, `${gpu_mem}` / `${gpu_mem_total}` (видеопамять; у встроенного GPU — выделенная ему общая память),
+  `${gpu_memperc}`, `${gpu_membar}`, `${gpu_count}`. Текстовые переменные принимают номер GPU: 0 — основной
+  (дискретный на ноутбуке с двумя видеокартами), 1 — следующий: `${gpu_name 1}`, `${gpu 1}`, `${gputemp 1}`;
+- `winconky --report` выводит всё, что отдаёт машина: адаптеры и сегменты видеопамяти, сырые данные батареи
+  (IOCTL и WMI), ACPI-зоны, датчики LibreHardwareMonitor, состояние Wi-Fi. Сохранить в файл:
+  `.\winconky.exe --report > report.txt`;
 - `${exec}` выполняется через `cmd /C`, `${curl}` и внешний IP — через встроенный `curl.exe`.
 
 Сборка: `cd windows && cargo build --release` на Windows; на macOS / Linux — `cargo build`
