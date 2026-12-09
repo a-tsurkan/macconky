@@ -154,7 +154,7 @@ impl Monitor {
         BatteryInfo { present: true, percent: 76.0, on_ac: false, charging: false, seconds_left: Some(5.0 * 3600.0 + 12.0 * 60.0) }
     }
     pub fn battery_health(&mut self) -> Option<BatteryHealth> {
-        Some(BatteryHealth { design_capacity: 75000, full_capacity: 69100, cycles: Some(184), temperature: None })
+        Some(BatteryHealth { design_capacity: 75000, full_capacity: 69100, cycles: Some(184), temperature: None, health: None })
     }
     pub fn ssd_health(&mut self, _idx: usize) -> Option<SsdHealth> {
         Some(SsdHealth {

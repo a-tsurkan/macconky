@@ -54,6 +54,9 @@ struct State {
     updated: Option<Instant>,
     /// root\WMI BatteryCycleCount: the battery class driver's own WMI data, read once a minute.
     battery_cycles: Option<u32>,
+    /// Wear in percent from the laptop maker's interface (GIGABYTE), when the firmware's ACPI
+    /// battery data has none.
+    battery_health: Option<f64>,
 }
 
 pub struct Lhm {
@@ -88,6 +91,10 @@ impl Lhm {
     /// Charge cycles from the battery driver's WMI class, when it reports them.
     pub fn battery_cycles(&self) -> Option<u32> {
         self.state.lock().unwrap().battery_cycles
+    }
+
+    pub fn battery_health(&self) -> Option<f64> {
+        self.state.lock().unwrap().battery_health
     }
 
     /// Blocks up to `timeout` for the first poll (used by `--sensors`).
@@ -145,11 +152,20 @@ fn poll(state: Arc<Mutex<State>>) {
     loop {
         if Instant::now() >= next_battery {
             next_battery = Instant::now() + Duration::from_secs(60);
-            let cycles = unsafe { connect("ROOT\\WMI") }.and_then(|svc| unsafe {
-                objects(&svc, "SELECT CycleCount FROM BatteryCycleCount")
-                    .map(|v| v.iter().filter_map(|o| get_number(o, "CycleCount")).filter(|c| *c > 0.0 && *c < 100000.0).fold(0.0, f64::max))
-            });
-            state.lock().unwrap().battery_cycles = cycles.filter(|c| *c > 0.0).map(|c| c as u32);
+            let (mut cycles, mut health) = (None, None);
+            if let Some(svc) = unsafe { connect("ROOT\\WMI") } {
+                cycles = unsafe { objects(&svc, "SELECT CycleCount FROM BatteryCycleCount") }
+                    .map(|v| v.iter().filter_map(|o| unsafe { get_number(o, "CycleCount") }).filter(|c| *c > 0.0 && *c < 100000.0).fold(0.0, f64::max))
+                    .filter(|c| *c > 0.0)
+                    .map(|c| c as u32);
+                if let Some(gb) = unsafe { gigabyte_battery(&svc) } {
+                    cycles = cycles.or(gb.cycles);
+                    health = gb.health;
+                }
+            }
+            let mut st = state.lock().unwrap();
+            st.battery_cycles = cycles;
+            st.battery_health = health;
         }
         if conn.is_none() && Instant::now() >= next_connect {
             conn = NAMESPACES.iter().find_map(|(ns, name)| unsafe { connect(ns) }.map(|s| (s, *name)));
@@ -232,6 +248,58 @@ unsafe fn objects(svc: &IWbemServices, wql: &str) -> Option<Vec<IWbemClassObject
         }
         Some(out)
     }
+}
+
+pub struct GigabyteBattery {
+    pub cycles: Option<u32>,
+    pub health: Option<f64>,
+    /// Raw results, for `--report`.
+    pub raw: Vec<String>,
+}
+
+/// GIGABYTE laptops (Aero, AORUS): their firmware leaves the ACPI cycle count at 0, but the
+/// embedded controller has it, behind GIGABYTE's ACPI WMI driver (installed with Control Center):
+/// `root\WMI` `GB_WMIACPI_Get`, methods `getBattCyc` / `getBattCyc1` (the larger counts) and
+/// `GetBatteryHealth`, each returning `Data`. Same calls as AeroCtl and the Linux aorus-laptop driver.
+pub unsafe fn gigabyte_battery(svc: &IWbemServices) -> Option<GigabyteBattery> {
+    unsafe {
+        let objs = objects(svc, "SELECT * FROM GB_WMIACPI_Get")?;
+        let inst = objs.first()?;
+        let path = get_string(inst, "__PATH")?;
+        let mut raw = Vec::new();
+        let mut call = |method: &str| -> Option<f64> {
+            let mut out: Option<IWbemClassObject> = None;
+            let r = svc.ExecMethod(&BSTR::from(path.as_str()), &BSTR::from(method), WBEM_GENERIC_FLAG_TYPE(0), None, None, Some(&mut out), None);
+            let v = match r {
+                Ok(()) => out.as_ref().and_then(|o| get_number(o, "Data")),
+                Err(e) => {
+                    raw.push(format!("{method}: error 0x{:08x}", e.code().0));
+                    return None;
+                }
+            };
+            raw.push(format!("{method}: {v:?}"));
+            v
+        };
+        let c1 = call("getBattCyc");
+        let c2 = call("getBattCyc1");
+        let h = call("GetBatteryHealth");
+        let cycles = [c1, c2].into_iter().flatten().filter(|c| *c > 0.0 && *c < 10000.0).fold(None, |m: Option<f64>, c| Some(m.map_or(c, |m| m.max(c))));
+        Some(GigabyteBattery { cycles: cycles.map(|c| c as u32), health: h.filter(|h| *h > 0.0 && *h <= 100.0), raw })
+    }
+}
+
+/// `--report`: GIGABYTE's battery methods, raw.
+pub fn gigabyte_report() -> Vec<String> {
+    std::thread::spawn(|| unsafe {
+        let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
+        let Some(svc) = connect("ROOT\\WMI") else { return vec!["no root\\WMI".to_string()] };
+        match gigabyte_battery(&svc) {
+            Some(g) => g.raw,
+            None => vec!["GB_WMIACPI_Get: not present (GIGABYTE ACPI WMI driver not installed, or not a GIGABYTE laptop)".to_string()],
+        }
+    })
+    .join()
+    .unwrap_or_default()
 }
 
 /// For `--report`: the listed properties of every object of a WQL query, one line per object.

@@ -86,10 +86,15 @@ pub struct BatteryHealth {
     pub full_capacity: u32,
     pub cycles: Option<u32>,
     pub temperature: Option<f64>,
+    /// Health reported directly by the laptop maker's interface, when there is one.
+    pub health: Option<f64>,
 }
 
 impl BatteryHealth {
     pub fn percent(&self) -> f64 {
+        if let Some(h) = self.health {
+            return h.min(100.0);
+        }
         if self.design_capacity > 0 { (self.full_capacity as f64 / self.design_capacity as f64 * 100.0).min(100.0) } else { 0.0 }
     }
     pub fn condition(&self) -> &'static str {

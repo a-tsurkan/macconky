@@ -343,12 +343,13 @@ impl FontDb {
         let px = size * scale;
         let mut pen = x;
         let by = (baseline * scale).round() as i32;
+        let lut = coverage_lut(color);
         for (i, g) in gl.iter().enumerate() {
             let gx = pen * scale;
             let base = gx.floor();
             let frac = ((gx - base) * 4.0).round().min(3.0) as u8;
             if let Some(b) = self.raster(&g.0, g.1, px, frac) {
-                blit(pm, &b, base as i32 + b.left, by + b.top, color);
+                blit(pm, &b, base as i32 + b.left, by + b.top, color, &lut);
             }
             pen += Self::advance(&g.0, g.1, size);
             if i + 1 < gl.len() {
@@ -376,8 +377,24 @@ fn family_names(face: &ttf_parser::Face) -> (Option<String>, Option<String>) {
     (typo, fam)
 }
 
+/// Coverage → alpha, the way DirectWrite's grayscale antialiasing treats it. Blending coverage
+/// linearly in sRGB makes light text on a dark panel thin and ragged (the edge pixels come out
+/// too dark), so coverage is gamma-corrected by the text's luminance and given DirectWrite's
+/// "enhanced contrast"; dark text gets only the contrast.
+fn coverage_lut(color: Color) -> [f32; 256] {
+    let lum = (0.2126 * color.r + 0.7152 * color.g + 0.0722 * color.b).clamp(0.0, 1.0);
+    let inv_gamma = 1.0 / (1.0 + 0.45 * lum);
+    const K: f32 = 0.3;
+    let mut lut = [0f32; 256];
+    for (i, v) in lut.iter_mut().enumerate() {
+        let a = (i as f32 / 255.0).powf(inv_gamma);
+        *v = (a * (K + 1.0) / (a * K + 1.0)).min(1.0);
+    }
+    lut
+}
+
 /// Source-over of a coverage mask in `color` onto premultiplied RGBA.
-fn blit(pm: &mut tiny_skia::Pixmap, b: &Bitmap, left: i32, top: i32, color: Color) {
+fn blit(pm: &mut tiny_skia::Pixmap, b: &Bitmap, left: i32, top: i32, color: Color, lut: &[f32; 256]) {
     let (pw, ph) = (pm.width() as i32, pm.height() as i32);
     let data = pm.data_mut();
     let (cr, cg, cb) = (color.r.clamp(0.0, 1.0), color.g.clamp(0.0, 1.0), color.b.clamp(0.0, 1.0));
@@ -396,7 +413,7 @@ fn blit(pm: &mut tiny_skia::Pixmap, b: &Bitmap, left: i32, top: i32, color: Colo
             if c == 0 {
                 continue;
             }
-            let a = c as f32 / 255.0 * ca;
+            let a = lut[c as usize] * ca;
             let i = ((py * pw + px) * 4) as usize;
             let inv = 1.0 - a;
             data[i] = (cr * a * 255.0 + data[i] as f32 * inv + 0.5) as u8;

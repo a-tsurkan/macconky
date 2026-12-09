@@ -1183,10 +1183,13 @@ impl Monitor {
         if h.cycles.is_none() {
             h.cycles = self.lhm.battery_cycles();
         }
+        if h.full_capacity == h.design_capacity {
+            h.health = self.lhm.battery_health();
+        }
         // Firmware that tracks no wear reports the design capacity as the full-charge capacity,
         // to the mWh, and no cycles (GIGABYTE AORUS, among others): "100 % health" would be
         // made up, so there is no health to show.
-        if h.cycles.is_none() && h.full_capacity == h.design_capacity {
+        if h.cycles.is_none() && h.health.is_none() && h.full_capacity == h.design_capacity {
             return None;
         }
         Some(h)
@@ -1853,6 +1856,7 @@ fn query_battery_health() -> Option<BatteryHealth> {
         full_capacity: all.iter().map(|h| h.full_capacity).sum(),
         cycles: all.iter().filter_map(|h| h.cycles).max(),
         temperature: first.temperature.or_else(|| all.iter().find_map(|h| h.temperature)),
+        health: None,
     })
 }
 
@@ -1878,6 +1882,7 @@ fn battery_from_device(path: &str) -> Option<BatteryHealth> {
                 full_capacity: bi.FullChargedCapacity,
                 cycles: if bi.CycleCount > 0 { Some(bi.CycleCount) } else { None },
                 temperature: None,
+                health: None,
             };
             let qt = BATTERY_QUERY_INFORMATION { BatteryTag: tag, InformationLevel: BatteryTemperature, AtRate: 0 };
             let mut t = [0u8; 4];
@@ -2147,6 +2152,11 @@ impl Monitor {
             ("ROOT\\CIMV2", "SELECT Name, DesignCapacity, FullChargeCapacity, EstimatedChargeRemaining, BatteryStatus FROM Win32_Battery", &["Name", "DesignCapacity", "FullChargeCapacity", "EstimatedChargeRemaining", "BatteryStatus"][..]),
         ] {
             report_wmi(&mut r, ns, q, p);
+        }
+
+        let _ = writeln!(r, "\n== Battery (GIGABYTE ACPI WMI)");
+        for line in super::lhm::gigabyte_report() {
+            let _ = writeln!(r, "{line}");
         }
 
         let _ = writeln!(r, "\n== Temperatures");

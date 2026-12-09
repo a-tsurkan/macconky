@@ -242,6 +242,42 @@ fn set_blur(hwnd: HWND, on: bool, acrylic: bool) {
     }
 }
 
+/// The window region covering the drawn panel: per row, the span whose alpha is at least half
+/// the panel's own (rows with the same span merged). The panel is convex, so a span per row is
+/// exact; pixels outside it are the antialiased edge, which the blur must not reach.
+fn panel_region(rgba: &[u8], w: i32, h: i32) -> HRGN {
+    let alpha = |x: i32, y: i32| rgba[((y * w + x) * 4 + 3) as usize];
+    // The panel background is the faintest pixel in the middle of the middle row (text and bars
+    // only add to it).
+    let mid = h / 2;
+    let panel = (w / 4..(3 * w / 4).max(w / 4 + 1)).map(|x| alpha(x.min(w - 1), mid)).min().unwrap_or(255);
+    let threshold = (panel / 2).max(1);
+    let span = |y: i32| -> Option<(i32, i32)> {
+        let l = (0..w).find(|&x| alpha(x, y) >= threshold)?;
+        let r = (0..w).rev().find(|&x| alpha(x, y) >= threshold)?;
+        Some((l, r + 1))
+    };
+    unsafe {
+        let rgn = CreateRectRgn(0, 0, 0, 0);
+        let mut y = 0;
+        while y < h {
+            let Some(s) = span(y) else {
+                y += 1;
+                continue;
+            };
+            let mut y2 = y + 1;
+            while y2 < h && span(y2) == Some(s) {
+                y2 += 1;
+            }
+            let part = CreateRectRgn(s.0, y, s.1, y2);
+            CombineRgn(Some(rgn), Some(rgn), Some(part), RGN_OR);
+            let _ = DeleteObject(part.into());
+            y = y2;
+        }
+        rgn
+    }
+}
+
 // ---- autostart
 
 fn exe_path() -> String {
@@ -623,11 +659,13 @@ impl State {
                 let ex = GetWindowLongPtrW(self.hwnd, GWL_EXSTYLE);
                 debug(&format!("ulw {w}x{h} at {x},{y}: {r:?}; corner pixel {px:?}; exstyle {ex:#x}; scale {}", self.scale));
             }
-            // Clip the blur to the rounded panel.
+            // Clip the blur to the rounded panel. The blur fills the whole window region, so the
+            // region has to follow the panel as drawn: a GDI round rect does not match its arcs and
+            // left blurred, untinted wallpaper showing in the corners.
             let radius = (self.app.renderer.style.corner_radius * self.scale).round() as i32;
             if self.blur_on == Some(true) && self.region != (w, h, radius) {
                 self.region = (w, h, radius);
-                let rgn = if radius > 0 { CreateRoundRectRgn(0, 0, w + 1, h + 1, radius * 2, radius * 2) } else { CreateRectRgn(0, 0, w, h) };
+                let rgn = panel_region(pm.data(), w, h);
                 SetWindowRgn(self.hwnd, Some(rgn), true);
             }
         }
