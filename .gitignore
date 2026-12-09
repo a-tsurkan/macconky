@@ -3,3 +3,4 @@ dist/
 /*.png
 .swiftpm/
 .DS_Store
+windows/target/
