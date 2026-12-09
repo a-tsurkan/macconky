@@ -32,6 +32,9 @@ const CMD_EDIT: usize = 3;
 const CMD_FOLDER: usize = 4;
 const CMD_AUTOSTART: usize = 5;
 const CMD_QUIT: usize = 6;
+const CMD_ELEVATE: usize = 7;
+/// Scheduled task that starts WinConky elevated at logon, without a UAC prompt.
+const TASK_NAME: &str = "WinConky";
 
 static MAIN_HWND: AtomicIsize = AtomicIsize::new(0);
 static DESKTOP_MODE: AtomicBool = AtomicBool::new(true);
@@ -286,11 +289,69 @@ fn exe_path() -> String {
     String::from_utf16_lossy(&buf[..n])
 }
 
-fn autostart_enabled() -> bool {
-    crate::metrics::win::reg_string(HKEY_CURRENT_USER, RUN_KEY, RUN_VALUE).is_some()
+fn is_elevated() -> bool {
+    unsafe { IsUserAnAdmin() }.as_bool()
 }
 
-fn set_autostart(on: bool, config: Option<&std::path::Path>) {
+/// Runs a console tool without showing a window; true when it exits with 0.
+fn run_hidden(exe: &str, args: &[&str]) -> bool {
+    use std::os::windows::process::CommandExt;
+    std::process::Command::new(exe).args(args).creation_flags(0x0800_0000).status().is_ok_and(|s| s.success()) // CREATE_NO_WINDOW
+}
+
+fn task_exists() -> bool {
+    run_hidden("schtasks.exe", &["/Query", "/TN", TASK_NAME])
+}
+
+fn autostart_enabled() -> bool {
+    crate::metrics::win::reg_string(HKEY_CURRENT_USER, RUN_KEY, RUN_VALUE).is_some() || task_exists()
+}
+
+fn xml_escape(s: &str) -> String {
+    s.replace('&', "&amp;").replace('<', "&lt;").replace('>', "&gt;").replace('"', "&quot;")
+}
+
+/// Start at logon as administrator: a scheduled task with the highest run level for this user,
+/// interactive, allowed on battery and without a time limit (what `schtasks /Create /SC ONLOGON`
+/// alone would not give: such a task does not start on a laptop running on battery).
+fn create_elevated_task(config: Option<&std::path::Path>) -> bool {
+    let user = format!("{}\\{}", std::env::var("USERDOMAIN").unwrap_or_default(), std::env::var("USERNAME").unwrap_or_default());
+    let args = config.map(|c| format!("-c \"{}\"", c.display())).unwrap_or_default();
+    let xml = format!(
+        r#"<?xml version="1.0" encoding="UTF-16"?>
+<Task version="1.2" xmlns="http://schemas.microsoft.com/windows/2004/02/mit/task">
+  <RegistrationInfo><Description>WinConky desktop system monitor</Description></RegistrationInfo>
+  <Triggers><LogonTrigger><Enabled>true</Enabled><UserId>{user}</UserId><Delay>PT10S</Delay></LogonTrigger></Triggers>
+  <Principals><Principal id="Author"><UserId>{user}</UserId><LogonType>InteractiveToken</LogonType><RunLevel>HighestAvailable</RunLevel></Principal></Principals>
+  <Settings>
+    <MultipleInstancesPolicy>IgnoreNew</MultipleInstancesPolicy>
+    <DisallowStartIfOnBatteries>false</DisallowStartIfOnBatteries>
+    <StopIfGoingOnBatteries>false</StopIfGoingOnBatteries>
+    <ExecutionTimeLimit>PT0S</ExecutionTimeLimit>
+    <Priority>7</Priority>
+  </Settings>
+  <Actions Context="Author"><Exec><Command>{exe}</Command><Arguments>{args}</Arguments></Exec></Actions>
+</Task>
+"#,
+        user = xml_escape(&user),
+        exe = xml_escape(&exe_path()),
+        args = xml_escape(&args)
+    );
+    let path = std::env::temp_dir().join("winconky-task.xml");
+    // schtasks reads the file as UTF-16 with a byte order mark.
+    let mut bytes = vec![0xFF, 0xFE];
+    for u in xml.encode_utf16() {
+        bytes.extend_from_slice(&u.to_le_bytes());
+    }
+    if std::fs::write(&path, bytes).is_err() {
+        return false;
+    }
+    let ok = run_hidden("schtasks.exe", &["/Create", "/TN", TASK_NAME, "/XML", &path.to_string_lossy(), "/F"]);
+    let _ = std::fs::remove_file(&path);
+    ok
+}
+
+fn set_run_key(on: bool, config: Option<&std::path::Path>) {
     let (k, v) = (wide(RUN_KEY), wide(RUN_VALUE));
     unsafe {
         if on {
@@ -309,6 +370,44 @@ fn set_autostart(on: bool, config: Option<&std::path::Path>) {
             );
         } else {
             let _ = RegDeleteKeyValueW(HKEY_CURRENT_USER, PCWSTR(k.as_ptr()), PCWSTR(v.as_ptr()));
+        }
+    }
+}
+
+/// Autostart. Running as administrator, WinConky registers a scheduled task that starts it
+/// elevated (needed for GIGABYTE's controller sensors); otherwise the usual Run key.
+fn set_autostart(on: bool, config: Option<&std::path::Path>) {
+    if on {
+        if is_elevated() && create_elevated_task(config) {
+            set_run_key(false, None);
+        } else {
+            set_run_key(true, config);
+        }
+    } else {
+        set_run_key(false, None);
+        if task_exists() && !run_hidden("schtasks.exe", &["/Delete", "/TN", TASK_NAME, "/F"]) {
+            // A task created as administrator can only be removed as administrator.
+            let args = wide(&format!("/Delete /TN {TASK_NAME} /F"));
+            unsafe {
+                ShellExecuteW(None, w!("runas"), w!("schtasks.exe"), PCWSTR(args.as_ptr()), PCWSTR::null(), SW_HIDE);
+            }
+        }
+    }
+}
+
+/// Starts WinConky again as administrator (UAC prompt) with the same arguments, then quits.
+fn relaunch_elevated() {
+    let args: Vec<String> = std::env::args()
+        .skip(1)
+        .map(|a| if a.contains(' ') || a.is_empty() { format!("\"{a}\"") } else { a })
+        .collect();
+    let exe = wide(&exe_path());
+    let params = wide(&args.join(" "));
+    let r = unsafe { ShellExecuteW(None, w!("runas"), PCWSTR(exe.as_ptr()), PCWSTR(params.as_ptr()), PCWSTR::null(), SW_SHOWNORMAL) };
+    if r.0 as isize > 32 {
+        // The elevated instance is starting: this one quits (its tray icon goes with it).
+        unsafe {
+            let _ = DestroyWindow(main_hwnd());
         }
     }
 }
@@ -424,6 +523,9 @@ fn show_menu(tray: HWND) {
         }
         let _ = AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null());
         item(CMD_AUTOSTART, "Start with Windows", if autostart_enabled() { MF_STRING | MF_CHECKED } else { MF_STRING });
+        if !is_elevated() {
+            item(CMD_ELEVATE, "Restart as administrator (laptop sensors)", MF_STRING);
+        }
         let _ = AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null());
         item(CMD_QUIT, "Quit WinConky", MF_STRING);
         let mut pt = POINT::default();
@@ -476,6 +578,7 @@ fn command(cmd: usize) {
             let cfg = with_state(|s| s.app.opts.config.clone()).flatten();
             set_autostart(!autostart_enabled(), cfg.as_deref());
         }
+        CMD_ELEVATE => relaunch_elevated(),
         CMD_QUIT => unsafe {
             let _ = DestroyWindow(main_hwnd());
         },
@@ -744,6 +847,14 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
 }
 
 pub fn run(app: App) -> i32 {
+    // Started as administrator with autostart through the Run key: move it to the elevated
+    // scheduled task, so the next logon starts WinConky with the laptop's sensors too.
+    if is_elevated() && crate::metrics::win::reg_string(HKEY_CURRENT_USER, RUN_KEY, RUN_VALUE).is_some() && !task_exists() {
+        if create_elevated_task(app.opts.config.as_deref()) {
+            set_run_key(false, None);
+            debug("autostart moved to the elevated scheduled task");
+        }
+    }
     unsafe {
         let _ = SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
         let hinst: HINSTANCE = GetModuleHandleW(None).map(|h| HINSTANCE(h.0)).unwrap_or_default();

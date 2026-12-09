@@ -58,6 +58,17 @@ struct State {
     /// Wear in percent from the laptop maker's interface (GIGABYTE), when the firmware's ACPI
     /// battery data has none.
     battery_health: Option<f64>,
+    /// GIGABYTE embedded controller (Aero / AORUS, WinConky running as administrator).
+    gb: GigabyteSensors,
+}
+
+/// Sensors of a GIGABYTE laptop's embedded controller.
+#[derive(Clone, Default, Debug)]
+pub struct GigabyteSensors {
+    pub cpu_temp: Option<f64>,
+    pub gpu_temp: Option<f64>,
+    /// (name, rpm)
+    pub fans: Vec<(String, f64)>,
 }
 
 pub struct Lhm {
@@ -92,6 +103,13 @@ impl Lhm {
     /// Charge cycles from the battery driver's WMI class, when it reports them.
     pub fn battery_cycles(&self) -> Option<u32> {
         self.state.lock().unwrap().battery_cycles
+    }
+
+    /// The GIGABYTE controller's sensors, while WinConky can reach them (they are refreshed with
+    /// the hardware monitor's, every two seconds).
+    pub fn gigabyte(&self) -> GigabyteSensors {
+        let st = self.state.lock().unwrap();
+        if st.updated.is_some_and(|t| t.elapsed() < Duration::from_secs(15)) { st.gb.clone() } else { GigabyteSensors::default() }
     }
 
     pub fn battery_health(&self) -> Option<f64> {
@@ -150,7 +168,22 @@ fn poll(state: Arc<Mutex<State>>) {
     let mut conn: Option<(IWbemServices, &'static str)> = None;
     let mut next_connect = Instant::now();
     let mut next_battery = Instant::now();
+    // GIGABYTE controller: the WMI connection, the instance path and the getter list; looked up
+    // again once a minute while missing (it needs administrator rights).
+    let mut gb: Option<(IWbemServices, String, Vec<(String, bool, Vec<String>)>)> = None;
+    let mut next_gb = Instant::now();
+    let mut fan_swap: [Option<bool>; 4] = [None; 4];
     loop {
+        if gb.is_none() && Instant::now() >= next_gb {
+            next_gb = Instant::now() + Duration::from_secs(60);
+            gb = unsafe { connect("ROOT\\WMI") }.and_then(|svc| unsafe {
+                let methods = gigabyte_methods(&svc)?;
+                let path = get_string(objects(&svc, "SELECT * FROM GB_WMIACPI_Get")?.first()?, "__PATH")?;
+                Some((svc, path, methods))
+            });
+        }
+        let gb_now = gb.as_ref().map(|(svc, path, methods)| unsafe { gigabyte_sensors(svc, path, methods, &mut fan_swap) }).unwrap_or_default();
+        state.lock().unwrap().gb = gb_now;
         if Instant::now() >= next_battery {
             next_battery = Instant::now() + Duration::from_secs(60);
             let (mut cycles, mut health) = (None, None);
@@ -355,7 +388,13 @@ pub fn gigabyte_report() -> Vec<String> {
             None => out.push("classes: query failed".into()),
         }
         let instances = objects(&svc, "SELECT * FROM GB_WMIACPI_Get");
-        out.push(format!("GB_WMIACPI_Get instances: {}", instances.as_ref().map(|v| v.len().to_string()).unwrap_or("query failed".into())));
+        out.push(format!(
+            "GB_WMIACPI_Get instances: {}",
+            instances
+                .as_ref()
+                .map(|v| v.len().to_string())
+                .unwrap_or("query failed (the controller answers administrators only: run WinConky as administrator)".into())
+        ));
         let path = instances.as_ref().and_then(|v| v.first()).and_then(|i| get_string(i, "__PATH"));
         let Some(methods) = gigabyte_methods(&svc) else {
             out.push("GB_WMIACPI_Get: class not found (GIGABYTE ACPI WMI driver missing)".into());
@@ -371,7 +410,8 @@ pub fn gigabyte_report() -> Vec<String> {
         };
         for (name, has_in, outs) in &methods {
             let l = name.to_lowercase();
-            if *has_in || !(l.contains("batt") || l.contains("cyc") || l.contains("health")) {
+            let sensor = l.starts_with("getrpm") || l.contains("temp") || l.contains("fanduty");
+            if *has_in || !(l.contains("batt") || l.contains("cyc") || l.contains("health") || sensor) {
                 continue;
             }
             match call_getter(&svc, &path, name, outs) {
@@ -408,6 +448,41 @@ unsafe fn safearray_strings(sa: *mut SAFEARRAY) -> Vec<String> {
         }
     }
     out
+}
+
+/// A fan speed from the controller: a 16-bit value whose bytes some models swap (AeroCtl swaps
+/// them on Aero 15 and P75, the Linux aorus-laptop driver on most models). The byte order is
+/// settled per fan by the first reading only one order makes a plausible speed (≤ 9000 rpm), and
+/// kept; until then the swapped order, as AeroCtl reads it.
+fn fan_rpm(raw: f64, swap: &mut Option<bool>) -> f64 {
+    let v = raw as u32 as u16;
+    let (swapped, plain) = (v.rotate_left(8) as f64, v as f64);
+    let ok = |r: f64| r <= 9000.0;
+    if swap.is_none() {
+        match (ok(swapped), ok(plain)) {
+            (true, false) => *swap = Some(true),
+            (false, true) => *swap = Some(false),
+            _ => {}
+        }
+    }
+    let r = if swap.unwrap_or(true) { swapped } else { plain };
+    if ok(r) { r } else { 0.0 }
+}
+
+/// CPU / GPU temperatures (°C) and fan speeds from GIGABYTE's controller getters.
+unsafe fn gigabyte_sensors(svc: &IWbemServices, path: &str, methods: &[(String, bool, Vec<String>)], swap: &mut [Option<bool>; 4]) -> GigabyteSensors {
+    let get = |name: &str| -> Option<f64> {
+        let (n, _, outs) = methods.iter().find(|m| !m.1 && m.0.eq_ignore_ascii_case(name))?;
+        unsafe { call_getter(svc, path, n, outs) }.ok().flatten()
+    };
+    let temp = |name: &str| get(name).filter(|t| *t > 1.0 && *t < 120.0);
+    let mut s = GigabyteSensors { cpu_temp: temp("getCpuTemp"), gpu_temp: temp("getGpuTemp1").or_else(|| temp("getGpuTemp2")), fans: Vec::new() };
+    for (i, label) in ["CPU fan", "GPU fan", "Fan 3", "Fan 4"].iter().enumerate() {
+        if let Some(raw) = get(&format!("getRpm{}", i + 1)) {
+            s.fans.push((label.to_string(), fan_rpm(raw, &mut swap[i])));
+        }
+    }
+    s
 }
 
 /// For `--report`: the listed properties of every object of a WQL query, one line per object.

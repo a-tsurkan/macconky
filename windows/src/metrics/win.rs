@@ -1356,7 +1356,7 @@ impl Monitor {
         // No kernel statistics: Task Manager's counters, then the hardware monitor.
         if let Some(first) = list.first_mut() {
             if first.temperature.is_none() {
-                first.temperature = self.lhm.gpu_temperature();
+                first.temperature = self.lhm.gpu_temperature().or_else(|| self.lhm.gigabyte().gpu_temp);
             }
         }
         if list.iter().all(|g| g.util == 0.0) {
@@ -1445,6 +1445,13 @@ impl Monitor {
                 out.push(Sensor { name: format!("{} {}", s.hardware().trim_start_matches('/'), s.name), value: s.value });
             }
         }
+        let gb = self.lhm.gigabyte();
+        if let Some(t) = gb.cpu_temp {
+            out.push(Sensor { name: "GIGABYTE CPU".into(), value: t });
+        }
+        if let Some(t) = gb.gpu_temp {
+            out.push(Sensor { name: "GIGABYTE GPU".into(), value: t });
+        }
         if let Some(t) = self.gpu_temperature() {
             out.push(Sensor { name: "GPU".into(), value: t });
         }
@@ -1488,6 +1495,10 @@ impl Monitor {
         if let Some(t) = self.lhm.cpu_temperature() {
             return Some(t);
         }
+        // GIGABYTE laptops: the embedded controller's CPU sensor (WinConky as administrator).
+        if let Some(t) = self.lhm.gigabyte().cpu_temp {
+            return Some(t);
+        }
         let zones = self.live_zones();
         let cpu: Vec<&Sensor> = zones
             .iter()
@@ -1519,6 +1530,17 @@ impl Monitor {
     /// (rpm, highest rpm seen)
     fn fans(&mut self) -> Vec<(f64, f64)> {
         let lhm = self.lhm.fans();
+        let gb = self.lhm.gigabyte().fans;
+        if lhm.is_empty() && !gb.is_empty() {
+            return gb
+                .into_iter()
+                .map(|(name, rpm)| {
+                    let max = self.lhm_fan_max.entry(format!("gigabyte/{name}")).or_insert(0.0);
+                    *max = max.max(rpm);
+                    (rpm, *max)
+                })
+                .collect();
+        }
         if !lhm.is_empty() {
             return lhm
                 .into_iter()
@@ -2168,6 +2190,7 @@ impl Monitor {
         for s in self.lhm.sensors() {
             let _ = writeln!(r, "{} {} [{}] = {:.1}", s.identifier, s.name, s.kind, s.value);
         }
+        let _ = writeln!(r, "GIGABYTE controller: {:?}", self.lhm.gigabyte());
         let _ = writeln!(r, "Parsed: cpu {:?} gpu {:?}, fans {}", self.cpu_temperature(false), self.gpu_temperature(), self.fan_count());
 
         let _ = writeln!(r, "\n== Wi-Fi (WLAN API)");
