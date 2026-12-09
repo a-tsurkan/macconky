@@ -11,6 +11,11 @@ use std::rc::Rc;
 pub struct Face {
     pub id: usize,
     pub font: FontVec,
+    path: PathBuf,
+    index: u32,
+    /// A variable font at a chosen weight: DirectWrite would need the axis values, so these
+    /// stay with ab_glyph.
+    variable: bool,
     upem: f32,
     height_u: f32,
     ascent_u: f32,
@@ -83,6 +88,8 @@ pub struct FontDb {
     next_id: usize,
     glyphs: RefCell<HashMap<(usize, u16, u32, u8), Rc<Bitmap>>>,
     widths: RefCell<HashMap<String, f32>>,
+    #[cfg(windows)]
+    dw: RefCell<crate::dwrite::Rasterizer>,
 }
 
 impl FontDb {
@@ -101,6 +108,8 @@ impl FontDb {
             next_id: 1,
             glyphs: RefCell::new(HashMap::new()),
             widths: RefCell::new(HashMap::new()),
+            #[cfg(windows)]
+            dw: RefCell::new(crate::dwrite::Rasterizer::new()),
         }
     }
 
@@ -189,6 +198,9 @@ impl FontDb {
             descent_u: font.descent_unscaled(),
             line_gap_u: font.line_gap_unscaled(),
             font,
+            path: path.clone(),
+            index,
+            variable: wght.is_some(),
         });
         self.next_id += 1;
         self.faces.insert(key, face.clone());
@@ -310,8 +322,20 @@ impl FontDb {
         if let Some(b) = self.glyphs.borrow().get(&key) {
             return Some(b.clone());
         }
+        // Windows: the system's own rasterizer, hinted like the rest of the desktop's text.
+        #[cfg(windows)]
+        let native = if face.variable {
+            None
+        } else {
+            self.dw.borrow_mut().raster(face.id, &face.path, face.index, g.0, px, frac as f32 / 4.0)
+        };
+        #[cfg(not(windows))]
+        let native: Option<Bitmap> = None;
         let glyph = g.with_scale_and_position(face.scale(px), point(frac as f32 / 4.0, 0.0));
-        let bmp = match face.font.outline_glyph(glyph) {
+        let bmp = if let Some(b) = native {
+            b
+        } else {
+            match face.font.outline_glyph(glyph) {
             Some(og) => {
                 let b = og.px_bounds();
                 let w = b.width().max(0.0) as u32;
@@ -326,6 +350,7 @@ impl FontDb {
                 Bitmap { left: b.min.x as i32, top: b.min.y as i32, w, h, cov }
             }
             None => Bitmap { left: 0, top: 0, w: 0, h: 0, cov: Vec::new() },
+            }
         };
         let rc = Rc::new(bmp);
         let mut cache = self.glyphs.borrow_mut();

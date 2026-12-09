@@ -7,6 +7,8 @@ mod app;
 mod claude;
 mod config;
 mod eval;
+#[cfg(windows)]
+mod dwrite;
 mod fonts;
 mod holidays;
 mod locale;
