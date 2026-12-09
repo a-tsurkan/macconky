@@ -129,6 +129,8 @@ fn run_console(app: &mut App) -> i32 {
 }
 
 fn run_snapshot(app: &mut App, path: &PathBuf) -> i32 {
+    // A PNG is viewed on any screen and scaled: no subpixel colour fringes in it.
+    app.renderer.fonts.set_smoothing("grayscale");
     if app.uses("claude") {
         app.eval.claude.wait_for_first_scan(15);
     }

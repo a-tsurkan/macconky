@@ -42,6 +42,8 @@ pub struct RenderStyle {
     pub graph_radius: f32,
     pub blur: bool,
     pub blur_material: String,
+    /// windows_font_smoothing: "system" (default), "cleartype" or "grayscale".
+    pub font_smoothing: String,
 }
 
 fn k(name: &str) -> [String; 2] {
@@ -96,6 +98,7 @@ impl RenderStyle {
             graph_radius: dbl("graph_radius", 0.0) as f32,
             blur: c.bool_any(&[blur_keys[0].as_str(), blur_keys[1].as_str()], false),
             blur_material: opt("blur_material").unwrap_or_else(|| "blur".into()).to_lowercase(),
+            font_smoothing: opt("font_smoothing").unwrap_or_else(|| "system".into()),
         }
     }
 
@@ -201,7 +204,9 @@ fn polyline(pts: &[Point]) -> Option<Path> {
 
 impl Renderer {
     pub fn new(style: RenderStyle) -> Renderer {
-        Renderer { style, fonts: FontDb::new(), placed: Vec::new(), images: Vec::new(), image_cache: HashMap::new(), width: 100.0, height: 20.0 }
+        let mut fonts = FontDb::new();
+        fonts.set_smoothing(&style.font_smoothing);
+        Renderer { style, fonts, placed: Vec::new(), images: Vec::new(), image_cache: HashMap::new(), width: 100.0, height: 20.0 }
     }
 
     fn text_width(&mut self, s: &str, f: &TextFont) -> f32 {

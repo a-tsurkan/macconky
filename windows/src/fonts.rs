@@ -61,7 +61,9 @@ pub struct Bitmap {
     pub top: i32,
     pub w: u32,
     pub h: u32,
+    /// Coverage: one byte per pixel, or three (red, green, blue subpixels) when `rgb`.
     pub cov: Vec<u8>,
+    pub rgb: bool,
 }
 
 struct Candidate {
@@ -347,9 +349,9 @@ impl FontDb {
                         cov[(y * w + x) as usize] = (c.clamp(0.0, 1.0).powf(0.85) * 255.0 + 0.5) as u8;
                     }
                 });
-                Bitmap { left: b.min.x as i32, top: b.min.y as i32, w, h, cov }
+                Bitmap { left: b.min.x as i32, top: b.min.y as i32, w, h, cov, rgb: false }
             }
-            None => Bitmap { left: 0, top: 0, w: 0, h: 0, cov: Vec::new() },
+            None => Bitmap { left: 0, top: 0, w: 0, h: 0, cov: Vec::new(), rgb: false },
             }
         };
         let rc = Rc::new(bmp);
@@ -359,6 +361,21 @@ impl FontDb {
         }
         cache.insert(key, rc.clone());
         Some(rc)
+    }
+
+    /// Glyph smoothing on Windows (`windows_font_smoothing`): "cleartype", "grayscale" or "system".
+    pub fn set_smoothing(&mut self, mode: &str) {
+        #[cfg(windows)]
+        {
+            let m = crate::dwrite::Smoothing::from_config(mode);
+            let mut dw = self.dw.borrow_mut();
+            if dw.smoothing != m {
+                dw.smoothing = m;
+                self.glyphs.borrow_mut().clear();
+            }
+        }
+        #[cfg(not(windows))]
+        let _ = mode;
     }
 
     /// Draws `s` with its baseline at (x, baseline) in layout units, scaled by `scale` to pixels.
@@ -434,12 +451,32 @@ fn blit(pm: &mut tiny_skia::Pixmap, b: &Bitmap, left: i32, top: i32, color: Colo
             if px < 0 || px >= pw {
                 continue;
             }
+            let i = ((py * pw + px) * 4) as usize;
+            if b.rgb {
+                // ClearType: each subpixel blends with its own coverage; the pixel's alpha takes
+                // the strongest, so the panel stays opaque where the text is.
+                let k = ((y * b.w as i32 + x) * 3) as usize;
+                let (r, g, bl) = (b.cov[k], b.cov[k + 1], b.cov[k + 2]);
+                if r == 0 && g == 0 && bl == 0 {
+                    continue;
+                }
+                let (ar, ag, ab) = (lut[r as usize] * ca, lut[g as usize] * ca, lut[bl as usize] * ca);
+                let am = ar.max(ag).max(ab);
+                data[i] = (cr * ar * 255.0 + data[i] as f32 * (1.0 - ar) + 0.5) as u8;
+                data[i + 1] = (cg * ag * 255.0 + data[i + 1] as f32 * (1.0 - ag) + 0.5) as u8;
+                data[i + 2] = (cb * ab * 255.0 + data[i + 2] as f32 * (1.0 - ab) + 0.5) as u8;
+                data[i + 3] = (am * 255.0 + data[i + 3] as f32 * (1.0 - am) + 0.5) as u8;
+                // Premultiplied: a channel can not exceed the alpha.
+                for c in 0..3 {
+                    data[i + c] = data[i + c].min(data[i + 3]);
+                }
+                continue;
+            }
             let c = b.cov[(y * b.w as i32 + x) as usize];
             if c == 0 {
                 continue;
             }
             let a = lut[c as usize] * ca;
-            let i = ((py * pw + px) * 4) as usize;
             let inv = 1.0 - a;
             data[i] = (cr * a * 255.0 + data[i] as f32 * inv + 0.5) as u8;
             data[i + 1] = (cg * a * 255.0 + data[i + 1] as f32 * inv + 0.5) as u8;
@@ -498,7 +535,7 @@ pub fn rasterizer_report() -> String {
     match r.raster(usize::MAX, &path, 0, gid.0, 14.0, 0.0) {
         Some(b) => {
             let levels: std::collections::HashSet<u8> = b.cov.iter().copied().collect();
-            format!("Text: DirectWrite, 'a' at 14 px = {}x{} px, {} coverage levels", b.w, b.h, levels.len())
+            format!("Text: DirectWrite {:?}, 'a' at 14 px = {}x{} px, {} coverage levels", r.smoothing, b.w, b.h, levels.len())
         }
         None => "Text: DirectWrite unavailable, ab_glyph fallback".into(),
     }
