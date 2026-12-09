@@ -1220,10 +1220,11 @@ impl Evaluator {
                     return;
                 };
                 text!(match name {
+                    "battery_health" if h.wear_unknown => "N/A".into(),
                     "battery_health" => self.fmt().percent(h.percent()),
                     "battery_cycles" => h.cycles.map(|c| c.to_string()).unwrap_or("N/A".into()),
                     "battery_cycles_max" => "N/A".into(),
-                    "battery_condition" => h.condition().to_string(),
+                    "battery_condition" => h.condition(),
                     "battery_capacity" => h.full_capacity.to_string(),
                     "battery_design_capacity" => h.design_capacity.to_string(),
                     _ => fmt_temp(h.temperature),
@@ -1231,7 +1232,7 @@ impl Evaluator {
             }
             "battery_health_bar" => {
                 let g = self.bar_args(at);
-                out.push(Elem::Bar(self.mon.battery_health().map(|h| h.percent()).unwrap_or(0.0) / 100.0, g.w, g.h));
+                out.push(Elem::Bar(self.mon.battery_health().filter(|h| !h.wear_unknown).map(|h| h.percent()).unwrap_or(0.0) / 100.0, g.w, g.h));
             }
             "acpiacadapter" => text!(if self.mon.battery().on_ac { "on-line".to_string() } else { "off-line".to_string() }),
 

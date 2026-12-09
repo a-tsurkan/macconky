@@ -596,6 +596,50 @@ fn request_redraw() {
 
 // ---- desktop layer: raise over "Show desktop" (Win+D), sink again afterwards
 
+/// The top-level window that draws the desktop (wallpaper and icons): Progman, or the WorkerW
+/// hosting SHELLDLL_DefView when a wallpaper engine has split it off.
+fn desktop_shell() -> Option<HWND> {
+    unsafe {
+        let progman = FindWindowW(w!("Progman"), PCWSTR::null()).ok();
+        if let Some(p) = progman {
+            if FindWindowExW(Some(p), None, w!("SHELLDLL_DefView"), PCWSTR::null()).is_ok() {
+                return Some(p);
+            }
+        }
+        let mut after: Option<HWND> = None;
+        for _ in 0..64 {
+            let Ok(w) = FindWindowExW(None, after, w!("WorkerW"), PCWSTR::null()) else { break };
+            if FindWindowExW(Some(w), None, w!("SHELLDLL_DefView"), PCWSTR::null()).is_ok() {
+                return Some(w);
+            }
+            after = Some(w);
+        }
+        progman
+    }
+}
+
+/// Where the widget belongs in desktop mode: right above the desktop window, under every other
+/// window. HWND_BOTTOM is not that place: it puts the widget under the desktop window itself,
+/// where it vanishes behind the wallpaper as soon as the desktop or another window is activated.
+/// Returns the window to insert after, or None when the widget is already there.
+fn desktop_slot(me: HWND) -> Option<HWND> {
+    let Some(shell) = desktop_shell() else { return Some(HWND_BOTTOM) };
+    match unsafe { GetWindow(shell, GW_HWNDPREV) } {
+        Ok(prev) if prev == me => None,
+        Ok(prev) => Some(prev),
+        Err(_) => Some(HWND_TOP),
+    }
+}
+
+/// Puts the widget back right above the desktop window if something moved it.
+fn sink_to_desktop(me: HWND) {
+    if let Some(after) = desktop_slot(me) {
+        unsafe {
+            let _ = SetWindowPos(me, Some(after), 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_NOOWNERZORDER);
+        }
+    }
+}
+
 unsafe extern "system" fn foreground_hook(_: HWINEVENTHOOK, _: u32, hwnd: HWND, _: i32, _: i32, _: u32, _: u32) {
     if !DESKTOP_MODE.load(Ordering::Relaxed) || hwnd.0.is_null() {
         return;
@@ -614,7 +658,7 @@ unsafe extern "system" fn foreground_hook(_: HWINEVENTHOOK, _: u32, hwnd: HWND, 
             let _ = SetWindowPos(me, Some(HWND_TOPMOST), 0, 0, 0, 0, flags);
         } else if !desktop && RAISED.swap(false, Ordering::Relaxed) {
             let _ = SetWindowPos(me, Some(HWND_NOTOPMOST), 0, 0, 0, 0, flags);
-            let _ = SetWindowPos(me, Some(HWND_BOTTOM), 0, 0, 0, 0, flags);
+            sink_to_desktop(me);
         }
     }
 }
@@ -681,8 +725,11 @@ impl State {
                 ex |= WS_EX_TOPMOST;
             }
             SetWindowLongPtrW(self.hwnd, GWL_EXSTYLE, ex.0 as isize);
-            let after = if topmost { HWND_TOPMOST } else if DESKTOP_MODE.load(Ordering::Relaxed) { HWND_BOTTOM } else { HWND_NOTOPMOST };
+            let after = if topmost { HWND_TOPMOST } else { HWND_NOTOPMOST };
             let _ = SetWindowPos(self.hwnd, Some(after), 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_FRAMECHANGED);
+            if DESKTOP_MODE.load(Ordering::Relaxed) {
+                sink_to_desktop(self.hwnd);
+            }
         }
         self.update_blur();
         let iterations = self.app.opts.iterations.or_else(|| {
@@ -762,6 +809,11 @@ impl State {
                 let ex = GetWindowLongPtrW(self.hwnd, GWL_EXSTYLE);
                 debug(&format!("ulw {w}x{h} at {x},{y}: {r:?}; corner pixel {px:?}; exstyle {ex:#x}; scale {}", self.scale));
             }
+            // Explorer restarts, "Show desktop" and other shells' tricks can move the desktop
+            // window over the widget: put it back on top of the desktop on every update.
+            if DESKTOP_MODE.load(Ordering::Relaxed) && !RAISED.load(Ordering::Relaxed) {
+                sink_to_desktop(self.hwnd);
+            }
             // Clip the blur to the rounded panel. The blur fills the whole window region, so the
             // region has to follow the panel as drawn: a GDI round rect does not match its arcs and
             // left blurred, untinted wallpaper showing in the corners.
@@ -794,8 +846,13 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
         WM_WINDOWPOSCHANGING => {
             if hwnd == main_hwnd() && DESKTOP_MODE.load(Ordering::Relaxed) && !RAISED.load(Ordering::Relaxed) {
                 let wp = unsafe { &mut *(lp.0 as *mut WINDOWPOS) };
-                wp.hwndInsertAfter = HWND_BOTTOM;
-                wp.flags &= !SWP_NOZORDER;
+                match desktop_slot(hwnd) {
+                    None => wp.flags |= SWP_NOZORDER,
+                    Some(after) => {
+                        wp.hwndInsertAfter = after;
+                        wp.flags &= !SWP_NOZORDER;
+                    }
+                }
             }
             LRESULT(0)
         }

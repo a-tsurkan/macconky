@@ -55,9 +55,8 @@ struct State {
     updated: Option<Instant>,
     /// root\WMI BatteryCycleCount: the battery class driver's own WMI data, read once a minute.
     battery_cycles: Option<u32>,
-    /// Wear in percent from the laptop maker's interface (GIGABYTE), when the firmware's ACPI
-    /// battery data has none.
-    battery_health: Option<f64>,
+    /// Battery state code from the laptop maker's interface (GIGABYTE GetBatteryHealth: 1 = normal).
+    battery_status: Option<u32>,
     /// GIGABYTE embedded controller (Aero / AORUS, WinConky running as administrator).
     gb: GigabyteSensors,
 }
@@ -112,8 +111,8 @@ impl Lhm {
         if st.updated.is_some_and(|t| t.elapsed() < Duration::from_secs(15)) { st.gb.clone() } else { GigabyteSensors::default() }
     }
 
-    pub fn battery_health(&self) -> Option<f64> {
-        self.state.lock().unwrap().battery_health
+    pub fn battery_status(&self) -> Option<u32> {
+        self.state.lock().unwrap().battery_status
     }
 
     /// Blocks up to `timeout` for the first poll (used by `--sensors`).
@@ -194,12 +193,12 @@ fn poll(state: Arc<Mutex<State>>) {
                     .map(|c| c as u32);
                 if let Some(gb) = unsafe { gigabyte_battery(&svc) } {
                     cycles = cycles.or(gb.cycles);
-                    health = gb.health;
+                    health = gb.status;
                 }
             }
             let mut st = state.lock().unwrap();
             st.battery_cycles = cycles;
-            st.battery_health = health;
+            st.battery_status = health;
         }
         if conn.is_none() && Instant::now() >= next_connect {
             conn = NAMESPACES.iter().find_map(|(ns, name)| unsafe { connect(ns) }.map(|s| (s, *name)));
@@ -290,7 +289,8 @@ const GIGABYTE_HEALTH: [&str; 1] = ["getbatteryhealth"];
 
 pub struct GigabyteBattery {
     pub cycles: Option<u32>,
-    pub health: Option<f64>,
+    /// GetBatteryHealth: a state code (1 = normal), not a percentage.
+    pub status: Option<u32>,
 }
 
 /// Methods of GB_WMIACPI_Get: (name, takes input, output parameter names).
@@ -364,11 +364,11 @@ pub unsafe fn gigabyte_battery(svc: &IWbemServices) -> Option<GigabyteBattery> {
             if is_cycles && v > 0.0 && v < 5000.0 {
                 cycles = Some(cycles.map_or(v, |c| c.max(v)));
             }
-            if is_health && v > 0.0 && v <= 100.0 {
+            if is_health && (0.0..256.0).contains(&v) {
                 health = Some(v);
             }
         }
-        Some(GigabyteBattery { cycles: cycles.map(|c| c as u32), health })
+        Some(GigabyteBattery { cycles: cycles.map(|c| c as u32), status: health.map(|h| h as u32) })
     }
 }
 

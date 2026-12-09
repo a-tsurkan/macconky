@@ -86,19 +86,25 @@ pub struct BatteryHealth {
     pub full_capacity: u32,
     pub cycles: Option<u32>,
     pub temperature: Option<f64>,
-    /// Health reported directly by the laptop maker's interface, when there is one.
-    pub health: Option<f64>,
+    /// The firmware tracks no wear: it reports the design capacity as the full-charge capacity,
+    /// so the health percentage is unknown (cycles may still be known).
+    pub wear_unknown: bool,
+    /// State reported by the laptop maker's interface ("Normal"), when there is one.
+    pub status: Option<String>,
 }
 
 impl BatteryHealth {
     pub fn percent(&self) -> f64 {
-        if let Some(h) = self.health {
-            return h.min(100.0);
-        }
         if self.design_capacity > 0 { (self.full_capacity as f64 / self.design_capacity as f64 * 100.0).min(100.0) } else { 0.0 }
     }
-    pub fn condition(&self) -> &'static str {
-        if self.percent() >= 80.0 { "Normal" } else { "Replace Soon" }
+    pub fn condition(&self) -> String {
+        if let Some(s) = &self.status {
+            return s.clone();
+        }
+        if self.wear_unknown {
+            return "N/A".into();
+        }
+        (if self.percent() >= 80.0 { "Normal" } else { "Replace Soon" }).into()
     }
 }
 
