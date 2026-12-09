@@ -1174,25 +1174,22 @@ impl Monitor {
     }
 
     pub fn battery_health(&mut self) -> Option<BatteryHealth> {
-        if self.bat_health.0.is_some_and(|t| t.elapsed().as_secs() < 60) {
-            let mut h = self.bat_health.1.clone();
-            if let Some(b) = h.as_mut() {
-                if b.cycles.is_none() {
-                    b.cycles = self.lhm.battery_cycles();
-                }
-            }
-            return h;
+        if !self.bat_health.0.is_some_and(|t| t.elapsed().as_secs() < 60) {
+            self.bat_health = (Some(Instant::now()), query_battery_health());
         }
-        let mut h = query_battery_health();
-        self.bat_health = (Some(Instant::now()), h.clone());
+        let mut h = self.bat_health.1.clone()?;
         // Cycles the IOCTL leaves at 0 may still be in the driver's WMI data (polled in the
         // background, so it is asked every time rather than cached with the rest).
-        if let Some(b) = h.as_mut() {
-            if b.cycles.is_none() {
-                b.cycles = self.lhm.battery_cycles();
-            }
+        if h.cycles.is_none() {
+            h.cycles = self.lhm.battery_cycles();
         }
-        h
+        // Firmware that tracks no wear reports the design capacity as the full-charge capacity,
+        // to the mWh, and no cycles (GIGABYTE AORUS, among others): "100 % health" would be
+        // made up, so there is no health to show.
+        if h.cycles.is_none() && h.full_capacity == h.design_capacity {
+            return None;
+        }
+        Some(h)
     }
 
     pub fn ssd_health(&mut self, idx: usize) -> Option<SsdHealth> {
@@ -1270,7 +1267,7 @@ impl Monitor {
     /// Video memory in use and its size, from the kernel's per-segment statistics (as System
     /// Informer reads it): dedicated VRAM for a discrete GPU; for an integrated one, whose
     /// "dedicated" segment is a small BIOS carve-out, the shared system memory it uses.
-    fn video_memory(luid: LUID, segments: u32) -> (f64, f64) {
+    fn video_memory(luid: LUID, segments: u32, ram: f64) -> (f64, f64) {
         let (mut ded_used, mut ded_total, mut sh_used, mut sh_total) = (0u64, 0u64, 0u64, 0u64);
         for seg in 0..segments.min(64) {
             unsafe {
@@ -1280,16 +1277,24 @@ impl Monitor {
                     continue;
                 }
                 let si = q.QueryResult.SegmentInformation;
+                // Some drivers (Intel) report an "unlimited" segment, CommitLimit ≈ 2^64: count
+                // what is resident in it, not its size.
+                let limit = if si.CommitLimit < 1 << 50 { si.CommitLimit } else { 0 };
                 if si.Aperture != 0 {
-                    sh_used += si.BytesResident;
-                    sh_total += si.CommitLimit;
+                    sh_used = sh_used.saturating_add(si.BytesResident);
+                    sh_total = sh_total.saturating_add(limit);
                 } else {
-                    ded_used += si.BytesResident;
-                    ded_total += si.CommitLimit;
+                    ded_used = ded_used.saturating_add(si.BytesResident);
+                    ded_total = ded_total.saturating_add(limit);
                 }
             }
         }
-        if ded_total >= 512 << 20 { (ded_used as f64, ded_total as f64) } else { (sh_used as f64, sh_total as f64) }
+        if ded_total >= 512 << 20 {
+            (ded_used as f64, ded_total as f64)
+        } else {
+            // Shared GPU memory: Windows lets a GPU take up to half of the RAM, as Task Manager shows.
+            (sh_used as f64, if ram > 0.0 { ram / 2.0 } else { sh_total as f64 })
+        }
     }
 
     /// Every GPU, the main one first: the discrete GPU of a hybrid laptop, else the one with the
@@ -1299,6 +1304,7 @@ impl Monitor {
             return self.gpu_cached.1.clone();
         }
         let now = Instant::now();
+        let ram = self.memory().total;
         let mut out: Vec<(bool, GpuInfo)> = Vec::new();
         let count = self.adapters().len();
         for i in 0..count {
@@ -1323,7 +1329,7 @@ impl Monitor {
             }
             ad.nodes = times;
             ad.sampled = Some(now);
-            let (mem_used, mem_total) = Self::video_memory(luid, segments);
+            let (mem_used, mem_total) = Self::video_memory(luid, segments, ram);
             let mut temperature = None;
             let mut fan_rpm = None;
             if let Some(pd) = Self::perf_data(handle) {
@@ -1414,13 +1420,15 @@ impl Monitor {
         self.zones.retain(|n, _| seen.contains(n));
     }
 
-    /// ACPI zones that behave like sensors: those that changed, and those still too new to judge.
+    /// ACPI zones that behave like sensors: only those seen to change. Firmware stubs report a
+    /// constant (\_TZ.TZ00 at 27.85 °C on many Intel laptops), so a zone is not trusted until it
+    /// moves.
     fn live_zones(&mut self) -> Vec<Sensor> {
         self.refresh_zones();
         let mut v: Vec<Sensor> = self
             .zones
             .iter()
-            .filter(|(_, z)| z.changed || z.first_seen.elapsed().as_secs() < ZONE_STATIC_SECS)
+            .filter(|(_, z)| z.changed)
             .map(|(n, z)| Sensor { name: n.clone(), value: z.value })
             .collect();
         v.sort_by(|a, b| a.name.cmp(&b.name));
@@ -1450,7 +1458,7 @@ impl Monitor {
                 let state = if z.changed {
                     "live"
                 } else if z.first_seen.elapsed().as_secs() < ZONE_STATIC_SECS {
-                    "not changed yet"
+                    "not changed yet, not shown until it does"
                 } else {
                     "constant, ignored"
                 };
