@@ -128,16 +128,38 @@ pub fn reg_values(root: HKEY, sub: &str) -> Vec<(String, String)> {
     out
 }
 
-fn nt_query(class: i32, initial: usize) -> Option<Vec<u8>> {
+/// Byte buffer with 8-byte alignment, for the variable-length NT / PDH structures read in place.
+struct AlignedBuf {
+    words: Vec<u64>,
+    len: usize,
+}
+
+impl AlignedBuf {
+    fn new(len: usize) -> AlignedBuf {
+        AlignedBuf { words: vec![0u64; len.div_ceil(8).max(1)], len }
+    }
+    fn as_mut_ptr(&mut self) -> *mut u8 {
+        self.words.as_mut_ptr() as *mut u8
+    }
+}
+
+impl std::ops::Deref for AlignedBuf {
+    type Target = [u8];
+    fn deref(&self) -> &[u8] {
+        unsafe { std::slice::from_raw_parts(self.words.as_ptr() as *const u8, self.len) }
+    }
+}
+
+fn nt_query(class: i32, initial: usize) -> Option<AlignedBuf> {
     let mut size = initial;
     for _ in 0..8 {
-        let mut buf = vec![0u8; size];
+        let mut buf = AlignedBuf::new(size);
         let mut ret = 0u32;
         let st = unsafe {
             NtQuerySystemInformation(SYSTEM_INFORMATION_CLASS(class), buf.as_mut_ptr() as *mut c_void, size as u32, &mut ret)
         };
         if st.0 >= 0 {
-            buf.truncate(ret.max(1) as usize);
+            buf.len = (ret as usize).clamp(1, size);
             return Some(buf);
         }
         // STATUS_INFO_LENGTH_MISMATCH / BUFFER_TOO_SMALL
@@ -333,7 +355,7 @@ impl Pdh {
         if r != PDH_MORE_DATA || size == 0 {
             return Vec::new();
         }
-        let mut buf = vec![0u8; size as usize + 16];
+        let mut buf = AlignedBuf::new(size as usize + 16);
         let items = buf.as_mut_ptr() as *mut PDH_FMT_COUNTERVALUE_ITEM_W;
         let r = unsafe { PdhGetFormattedCounterArrayW(c, fmt, &mut size, &mut count, Some(items)) };
         if r != 0 {

@@ -72,6 +72,7 @@ struct State {
     timer_ms: u32,
     last_sample: Option<Instant>,
     error: Option<String>,
+    blur_on: Option<bool>,
 }
 
 thread_local! {
@@ -190,13 +191,23 @@ struct CompositionData {
     size: usize,
 }
 
-fn enable_blur(hwnd: HWND, acrylic: bool) {
+/// Blur only works with "Transparency effects" on and a local (non-RDP) session; otherwise Windows fills
+/// the accent with an opaque colour, so the panel falls back to plain per-pixel transparency.
+fn blur_available() -> bool {
+    let key = "Software\\Microsoft\\Windows\\CurrentVersion\\Themes\\Personalize";
+    let transparency = crate::metrics::win::reg_dword(HKEY_CURRENT_USER, key, "EnableTransparency").unwrap_or(1) != 0;
+    let remote = unsafe { GetSystemMetrics(SM_REMOTESESSION) } != 0;
+    transparency && !remote
+}
+
+fn set_blur(hwnd: HWND, on: bool, acrylic: bool) {
     type Swca = unsafe extern "system" fn(HWND, *mut CompositionData) -> BOOL;
     unsafe {
         let Ok(user32) = LoadLibraryW(w!("user32.dll")) else { return };
         let Some(f) = GetProcAddress(user32, s!("SetWindowCompositionAttribute")) else { return };
         let f: Swca = std::mem::transmute(f);
-        let mut policy = AccentPolicy { state: if acrylic { 4 } else { 3 }, flags: 0, gradient: 0x0100_0000, animation: 0 };
+        let state = if !on { 0 } else if acrylic { 4 } else { 3 };
+        let mut policy = AccentPolicy { state, flags: 0, gradient: 0x0100_0000, animation: 0 };
         let mut data = CompositionData { attribute: 19, data: &mut policy as *mut _ as *mut c_void, size: std::mem::size_of::<AccentPolicy>() };
         let _ = f(hwnd, &mut data);
     }
@@ -462,6 +473,22 @@ impl State {
         }
     }
 
+    fn update_blur(&mut self) {
+        let want = self.app.renderer.style.blur && blur_available();
+        if self.blur_on != Some(want) {
+            if want || self.blur_on.is_some() {
+                set_blur(self.hwnd, want, self.app.renderer.style.blur_material == "acrylic");
+            }
+            if !want && self.blur_on == Some(true) {
+                unsafe {
+                    SetWindowRgn(self.hwnd, None, true);
+                }
+            }
+            self.blur_on = Some(want);
+            self.region = (0, 0, -1);
+        }
+    }
+
     fn apply_settings(&mut self) {
         let cfg = &self.app.cfg;
         let ms = (self.app.interval() * 1000.0).round().max(100.0) as u32;
@@ -488,9 +515,7 @@ impl State {
             let after = if topmost { HWND_TOPMOST } else if DESKTOP_MODE.load(Ordering::Relaxed) { HWND_BOTTOM } else { HWND_NOTOPMOST };
             let _ = SetWindowPos(self.hwnd, Some(after), 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_FRAMECHANGED);
         }
-        if self.app.renderer.style.blur {
-            enable_blur(self.hwnd, self.app.renderer.style.blur_material == "acrylic");
-        }
+        self.update_blur();
         let iterations = self.app.opts.iterations.or_else(|| {
             let n = self.app.cfg.int("total_run_times", 0);
             if n > 0 { Some(n as u64) } else { None }
@@ -565,7 +590,7 @@ impl State {
             let _ = UpdateLayeredWindow(self.hwnd, None, Some(&dst), Some(&size), Some(dib.dc), Some(&src), COLORREF(0), Some(&blend), ULW_ALPHA);
             // Clip the blur to the rounded panel.
             let radius = (self.app.renderer.style.corner_radius * self.scale).round() as i32;
-            if self.app.renderer.style.blur && self.region != (w, h, radius) {
+            if self.blur_on == Some(true) && self.region != (w, h, radius) {
                 self.region = (w, h, radius);
                 let rgn = if radius > 0 { CreateRoundRectRgn(0, 0, w + 1, h + 1, radius * 2, radius * 2) } else { CreateRectRgn(0, 0, w, h) };
                 SetWindowRgn(self.hwnd, Some(rgn), true);
@@ -608,7 +633,10 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
             LRESULT(0)
         }
         WM_DPICHANGED | WM_DISPLAYCHANGE | WM_SETTINGCHANGE => {
-            with_state(|s| s.region = (0, 0, -1));
+            with_state(|s| {
+                s.region = (0, 0, -1);
+                s.update_blur();
+            });
             request_redraw();
             unsafe { DefWindowProcW(hwnd, msg, wp, lp) }
         }
@@ -695,6 +723,7 @@ pub fn run(app: App) -> i32 {
             timer_ms: 0,
             last_sample: None,
             error: None,
+            blur_on: None,
         };
         STATE.with(|s| *s.borrow_mut() = Some(state));
         with_state(|s| {

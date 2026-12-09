@@ -1,4 +1,4 @@
-let appVersion = "1.0.0"
+let appVersion = "1.1.0"
 let buildDate = "2026-12-05"
 
 /// Used when no config file exists. Also printed by `macconky -C`.

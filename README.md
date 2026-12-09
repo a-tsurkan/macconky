@@ -1,4 +1,4 @@
-# MacConky — порт conky для macOS
+# MacConky — порт conky для macOS (и WinConky для Windows)
 
 Нативный (Swift + AppKit) системный монитор на рабочем столе, совместимый с конфигами
 [conky](https://github.com/brndnmtthws/conky). Читает те же `conky.conf` / `.conkyrc`
@@ -38,6 +38,35 @@ make autostart  # запуск при входе в систему (LaunchAgent)
 универсальный zip для релиза в `dist/release/`.
 
 Нужны Xcode Command Line Tools (Swift 5.9+) и macOS 12+. Поддерживаются Apple Silicon и Intel.
+
+## Windows: WinConky
+
+В папке [`windows/`](windows) — порт на Rust для Windows 10 и 11 (x64 и ARM64): тот же формат конфига,
+те же переменные и тема Glass ([`themes/glass-windows.conf`](themes/glass-windows.conf)).
+
+1. Скачайте `WinConky-x.y.z-x64.zip` (или `-arm64.zip`) со страницы [Releases](../../releases) и распакуйте.
+2. Запустите `winconky.exe`. Бинарник не подписан: SmartScreen предупредит о неизвестном издателе —
+   «Подробнее» → «Выполнить в любом случае».
+3. При первом запуске тема Glass записывается в `%APPDATA%\conky\conky.conf`. Меню иконки в трее:
+   показать / скрыть, перечитать и редактировать конфиг, автозапуск с Windows, выход.
+   Конфиг перечитывается сам при сохранении файла.
+
+Окно прозрачно для мыши, лежит на слое рабочего стола и поднимается поверх, когда нажато «Свернуть все» (Win+D).
+Размытие под панелью: `windows_blur = true`; ключи `windows_*` (`windows_corner_radius`, `windows_bar_radius`,
+`windows_graph_style`…) работают так же, как `macos_*`, и macOS-темы открываются без правок.
+
+Отличия от macOS-версии:
+
+- температуры ядер CPU и обороты вентиляторов Windows обычным программам не отдаёт: показываются ACPI-зоны
+  (если их даёт прошивка) и температура / вентилятор видеокарты из драйвера. Нет датчика — в теме прочерк;
+- `${wireless_* wifi}`, `${addr}` и другие сетевые переменные принимают имена Windows («Wi-Fi», «Ethernet»)
+  и Unix-имена (`en0`, `wlan0` → Wi-Fi, `eth0` → Ethernet);
+- `${vol_* C:}`, `${fs_* C:}` — буквы дисков (`/` — системный диск); `${volumes}` перечисляет все диски;
+- `${windows_version}` («Windows 11 24H2»), `${bluetooth_status}`, `${if_bluetooth}`, `${memcommit}`;
+- `${exec}` выполняется через `cmd /C`, `${curl}` и внешний IP — через встроенный `curl.exe`.
+
+Сборка: `cd windows && cargo build --release` на Windows; на macOS / Linux — `cargo build`
+и `winconky -s shot.png` рисуют снимок на демо-метриках (для работы над темами).
 
 ## Тема Glass
 

@@ -55,7 +55,10 @@ jobs:
           Run "-c ..\themes\glass-windows.conf -s $out\glass.png --snapshot-bg 3B4252 --snapshot-samples 6" "snapshot"
           # Desktop window: runs for a few updates, then quits by itself.
           $gui = Start-Process -FilePath $exe -ArgumentList "-c ..\themes\glass-windows.conf -i 8" -PassThru
-          Start-Sleep -Seconds 6
+          Start-Sleep -Seconds 4
+          # "Show desktop" (Win+D): the widget has to come up over the desktop.
+          (New-Object -ComObject Shell.Application).ToggleDesktop()
+          Start-Sleep -Seconds 2
           Add-Type -AssemblyName System.Windows.Forms, System.Drawing
           $b = [System.Windows.Forms.Screen]::PrimaryScreen.Bounds
           $bmp = New-Object System.Drawing.Bitmap $b.Width, $b.Height
