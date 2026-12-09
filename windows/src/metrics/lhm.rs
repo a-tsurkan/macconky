@@ -251,6 +251,10 @@ unsafe fn objects(svc: &IWbemServices, wql: &str) -> Option<Vec<IWbemClassObject
     }
 }
 
+/// GIGABYTE getters, lower case: the two cycle counters (the larger one is the count) and health.
+const GIGABYTE_CYCLES: [&str; 2] = ["getbattcyc", "getbattcyc1"];
+const GIGABYTE_HEALTH: [&str; 1] = ["getbatteryhealth"];
+
 pub struct GigabyteBattery {
     pub cycles: Option<u32>,
     pub health: Option<f64>,
@@ -304,26 +308,27 @@ unsafe fn call_getter(svc: &IWbemServices, path: &str, method: &str, outs: &[Str
 /// design capacity into the full-charge one; the embedded controller has the real values behind
 /// GIGABYTE's ACPI WMI driver (installed with Control Center): `root\WMI` `GB_WMIACPI_Get`,
 /// getters such as `getBattCyc` / `getBattCyc1` and `GetBatteryHealth` (as AeroCtl and the Linux
-/// aorus-laptop driver call them). Method names differ between models, so every getter without
-/// input whose name mentions the battery's cycles or health is asked.
+/// aorus-laptop driver call them).
 pub unsafe fn gigabyte_battery(svc: &IWbemServices) -> Option<GigabyteBattery> {
     unsafe {
         let methods = gigabyte_methods(svc)?;
         let inst = objects(svc, "SELECT * FROM GB_WMIACPI_Get")?;
         let path = get_string(inst.first()?, "__PATH")?;
         let (mut cycles, mut health): (Option<f64>, Option<f64>) = (None, None);
+        // Only the getters whose meaning is known (AeroCtl, aorus-laptop): other methods with
+        // "battery" in the name return modes and flags, not counts.
         for (name, has_in, outs) in &methods {
-            let l = name.to_lowercase();
-            if *has_in || !l.contains("bat") {
+            if *has_in {
                 continue;
             }
-            let is_cycles = l.contains("cyc");
-            let is_health = l.contains("health");
+            let l = name.to_lowercase();
+            let is_cycles = GIGABYTE_CYCLES.contains(&l.as_str());
+            let is_health = GIGABYTE_HEALTH.contains(&l.as_str());
             if !is_cycles && !is_health {
                 continue;
             }
             let Ok(Some(v)) = call_getter(svc, &path, name, outs) else { continue };
-            if is_cycles && v > 0.0 && v < 10000.0 {
+            if is_cycles && v > 0.0 && v < 5000.0 {
                 cycles = Some(cycles.map_or(v, |c| c.max(v)));
             }
             if is_health && v > 0.0 && v <= 100.0 {
@@ -371,7 +376,17 @@ pub fn gigabyte_report() -> Vec<String> {
             }
             match call_getter(&svc, &path, name, outs) {
                 Err(code) => out.push(format!("{name}(): error 0x{:08x}{}", code, if code as u32 == 0x8004_1003 { " (access denied: needs administrator)" } else { "" })),
-                Ok(v) => out.push(format!("{name}(): {v:?} (outputs {})", outs.join(", "))),
+                Ok(v) => {
+                    let ln = l.as_str();
+                    let role = if GIGABYTE_CYCLES.contains(&ln) {
+                        " <- cycles"
+                    } else if GIGABYTE_HEALTH.contains(&ln) {
+                        " <- health"
+                    } else {
+                        ""
+                    };
+                    out.push(format!("{name}(): {v:?} (outputs {}){role}", outs.join(", ")))
+                }
             }
         }
         out
