@@ -86,6 +86,13 @@ fn with_state<R>(f: impl FnOnce(&mut State) -> R) -> Option<R> {
 
 /// A GUI-subsystem program has no console: borrow the parent's so --help, -o and -s print to the
 /// terminal. Redirected output (pipes, files) is left alone.
+/// Diagnostics on stderr when WINCONKY_DEBUG is set (CI smoke test).
+fn debug(msg: &str) {
+    if std::env::var_os("WINCONKY_DEBUG").is_some() {
+        eprintln!("[winconky] {msg}");
+    }
+}
+
 pub fn attach_console() {
     use windows::Win32::System::Console::{GetStdHandle, STD_OUTPUT_HANDLE};
     unsafe {
@@ -195,8 +202,10 @@ struct CompositionData {
 /// the accent with an opaque colour, so the panel falls back to plain per-pixel transparency.
 fn blur_available() -> bool {
     let key = "Software\\Microsoft\\Windows\\CurrentVersion\\Themes\\Personalize";
-    let transparency = crate::metrics::win::reg_dword(HKEY_CURRENT_USER, key, "EnableTransparency").unwrap_or(1) != 0;
+    let reg = crate::metrics::win::reg_dword(HKEY_CURRENT_USER, key, "EnableTransparency");
+    let transparency = reg.unwrap_or(1) != 0;
     let remote = unsafe { GetSystemMetrics(SM_REMOTESESSION) } != 0;
+    debug(&format!("EnableTransparency {reg:?}, remote session {remote}"));
     transparency && !remote
 }
 
@@ -475,6 +484,7 @@ impl State {
 
     fn update_blur(&mut self) {
         let want = self.app.renderer.style.blur && blur_available();
+        debug(&format!("blur: config {} available {} -> {}", self.app.renderer.style.blur, blur_available(), want));
         if self.blur_on != Some(want) {
             if want || self.blur_on.is_some() {
                 set_blur(self.hwnd, want, self.app.renderer.style.blur_material == "acrylic");
@@ -587,7 +597,12 @@ impl State {
             let size = SIZE { cx: w, cy: h };
             let src = POINT { x: 0, y: 0 };
             let blend = BLENDFUNCTION { BlendOp: AC_SRC_OVER as u8, BlendFlags: 0, SourceConstantAlpha: 255, AlphaFormat: AC_SRC_ALPHA as u8 };
-            let _ = UpdateLayeredWindow(self.hwnd, None, Some(&dst), Some(&size), Some(dib.dc), Some(&src), COLORREF(0), Some(&blend), ULW_ALPHA);
+            let r = UpdateLayeredWindow(self.hwnd, None, Some(&dst), Some(&size), Some(dib.dc), Some(&src), COLORREF(0), Some(&blend), ULW_ALPHA);
+            if self.updates <= 2 {
+                let px = pm.pixel(0, 0).map(|p| (p.red(), p.green(), p.blue(), p.alpha()));
+                let ex = GetWindowLongPtrW(self.hwnd, GWL_EXSTYLE);
+                debug(&format!("ulw {w}x{h} at {x},{y}: {r:?}; corner pixel {px:?}; exstyle {ex:#x}; scale {}", self.scale));
+            }
             // Clip the blur to the rounded panel.
             let radius = (self.app.renderer.style.corner_radius * self.scale).round() as i32;
             if self.blur_on == Some(true) && self.region != (w, h, radius) {

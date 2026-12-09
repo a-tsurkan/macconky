@@ -571,7 +571,7 @@ impl Monitor {
         if self.cpu_model.is_none() {
             let key = "HARDWARE\\DESCRIPTION\\System\\CentralProcessor\\0";
             let name = reg_string(HKEY_LOCAL_MACHINE, key, "ProcessorNameString").unwrap_or_else(|| "Unknown CPU".into());
-            self.cpu_model = Some(name.split_whitespace().collect::<Vec<_>>().join(" "));
+            self.cpu_model = Some(short_cpu_name(&name));
             self.base_mhz = reg_dword(HKEY_LOCAL_MACHINE, key, "~MHz").map(|v| v as f64);
         }
         self.cpu_model.clone().unwrap_or_default()
@@ -1300,12 +1300,41 @@ impl Monitor {
     }
 }
 
+/// "13th Gen Intel(R) Core(TM) i7-13700K", "AMD Ryzen 7 5800X 8-Core Processor",
+/// "Intel(R) Core(TM) i5-8250U CPU @ 1.60GHz" -> "Intel Core i7-13700K", "AMD Ryzen 7 5800X", "Intel Core i5-8250U".
+fn short_cpu_name(raw: &str) -> String {
+    let mut s = raw.replace("(R)", "").replace("(r)", "").replace("(TM)", "").replace("(tm)", "");
+    if let Some(i) = s.find(" @ ") {
+        s.truncate(i);
+    }
+    if let Some(i) = s.find(" with Radeon") {
+        s.truncate(i);
+    }
+    let words: Vec<&str> = s.split_whitespace().collect();
+    let mut out: Vec<&str> = Vec::new();
+    for (i, w) in words.iter().enumerate() {
+        let lw = w.to_ascii_lowercase();
+        let core_count = lw.ends_with("-core") || lw.ends_with("-cores");
+        let generation = i == 0 && words.get(1).is_some_and(|n| n.eq_ignore_ascii_case("gen"));
+        if core_count || generation || (i == 1 && lw == "gen") || lw == "processor" || lw == "cpu" {
+            continue;
+        }
+        out.push(w);
+    }
+    if out.is_empty() { raw.trim().to_string() } else { out.join(" ") }
+}
+
 fn os_version() -> (String, String) {
     let mut v = OSVERSIONINFOW { dwOSVersionInfoSize: std::mem::size_of::<OSVERSIONINFOW>() as u32, ..Default::default() };
     let _ = unsafe { RtlGetVersion(&mut v) };
     let key = "SOFTWARE\\Microsoft\\Windows NT\\CurrentVersion";
     let display = reg_string(HKEY_LOCAL_MACHINE, key, "DisplayVersion").unwrap_or_default();
-    let name = if v.dwMajorVersion >= 10 && v.dwBuildNumber >= 22000 {
+    let server = reg_string(HKEY_LOCAL_MACHINE, key, "InstallationType").is_some_and(|t| t.eq_ignore_ascii_case("server"));
+    let product = reg_string(HKEY_LOCAL_MACHINE, key, "ProductName").unwrap_or_default();
+    let name = if server && product.starts_with("Windows Server") {
+        // "Windows Server 2025 Datacenter" -> "Windows Server 2025"
+        product.split_whitespace().take(3).collect::<Vec<_>>().join(" ")
+    } else if v.dwMajorVersion >= 10 && v.dwBuildNumber >= 22000 {
         "Windows 11".to_string()
     } else if v.dwMajorVersion >= 10 {
         "Windows 10".to_string()

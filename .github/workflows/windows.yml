@@ -53,20 +53,28 @@ jobs:
           Run "--sensors" "sensors"
           Run "-c ..\themes\glass-windows.conf -o -i 2" "console"
           Run "-c ..\themes\glass-windows.conf -s $out\glass.png --snapshot-bg 3B4252 --snapshot-samples 6" "snapshot"
-          # Desktop window: runs for a few updates, then quits by itself.
-          $gui = Start-Process -FilePath $exe -ArgumentList "-c ..\themes\glass-windows.conf -i 8" -PassThru
-          Start-Sleep -Seconds 4
-          # "Show desktop" (Win+D): the widget has to come up over the desktop.
-          (New-Object -ComObject Shell.Application).ToggleDesktop()
-          Start-Sleep -Seconds 2
+          # Desktop window: runs for a few updates, then quits by itself. Once with blur, once without.
+          (Get-Content ..\themes\glass-windows.conf) -replace 'windows_blur = true', 'windows_blur = false' |
+            Set-Content $out\noblur.conf
           Add-Type -AssemblyName System.Windows.Forms, System.Drawing
-          $b = [System.Windows.Forms.Screen]::PrimaryScreen.Bounds
-          $bmp = New-Object System.Drawing.Bitmap $b.Width, $b.Height
-          $g = [System.Drawing.Graphics]::FromImage($bmp)
-          $g.CopyFromScreen($b.Location, [System.Drawing.Point]::Empty, $b.Size)
-          $bmp.Save("$out\desktop.png")
-          if (-not $gui.WaitForExit(30000)) { $gui.Kill(); throw "window mode did not quit after -i 8" }
-          if ($gui.ExitCode -ne 0) { throw "window mode exited with $($gui.ExitCode)" }
+          $env:WINCONKY_DEBUG = "1"
+          foreach ($case in @(@{name='blur'; conf='..\themes\glass-windows.conf'}, @{name='noblur'; conf="$out\noblur.conf"})) {
+            $gui = Start-Process -FilePath $exe -ArgumentList "-c $($case.conf) -i 8" -PassThru `
+                   -RedirectStandardError "$out\gui-$($case.name).err.txt" -RedirectStandardOutput "$out\gui-$($case.name).txt"
+            Start-Sleep -Seconds 4
+            # "Show desktop" (Win+D): the widget has to come up over the desktop.
+            (New-Object -ComObject Shell.Application).ToggleDesktop()
+            Start-Sleep -Seconds 2
+            $b = [System.Windows.Forms.Screen]::PrimaryScreen.Bounds
+            $bmp = New-Object System.Drawing.Bitmap $b.Width, $b.Height
+            $g = [System.Drawing.Graphics]::FromImage($bmp)
+            $g.CopyFromScreen($b.Location, [System.Drawing.Point]::Empty, $b.Size, ([System.Drawing.CopyPixelOperation]::SourceCopy -bor [System.Drawing.CopyPixelOperation]::CaptureBlt))
+            $bmp.Save("$out\desktop-$($case.name).png")
+            (New-Object -ComObject Shell.Application).UndoMinimizeALL()
+            if (-not $gui.WaitForExit(30000)) { $gui.Kill(); throw "window mode did not quit after -i 8" }
+            Get-Content "$out\gui-$($case.name).err.txt"
+            if ($gui.ExitCode -ne 0) { throw "window mode exited with $($gui.ExitCode)" }
+          }
 
       - name: Package
         run: |

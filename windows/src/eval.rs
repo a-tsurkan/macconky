@@ -1018,7 +1018,8 @@ impl Evaluator {
                     if i > 0 {
                         out.push(Elem::Newline);
                     }
-                    let body = tpl.replace("\\1", &vol.path).replace("\\2", &vol.name).replace("\\3", &vol.kind);
+                    let short = if vol.name.chars().count() > 18 { format!("{}…", vol.name.chars().take(17).collect::<String>().trim_end()) } else { vol.name.clone() };
+                    let body = tpl.replace("\\1", &vol.path).replace("\\2", &short).replace("\\3", &vol.kind);
                     let cached = v.state(VolumeTemplates::default, |c| c.parsed.get(&body).cloned());
                     let nodes = match cached {
                         Some(n) => n,
