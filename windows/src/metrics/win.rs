@@ -979,31 +979,53 @@ impl Monitor {
             let n = (*list).dwNumberOfItems as usize;
             let infos = std::slice::from_raw_parts((*list).InterfaceInfo.as_ptr(), n);
             let mut result = None;
-            for it in infos {
+            // A connected interface first (Wi-Fi Direct and other virtual adapters come and go).
+            let mut order: Vec<&WLAN_INTERFACE_INFO> = infos.iter().collect();
+            order.sort_by_key(|it| it.isState != wlan_interface_state_connected);
+            for it in order {
                 let guid: GUID = it.InterfaceGuid;
+                let connected = it.isState == wlan_interface_state_connected;
                 let mut size = 0u32;
                 let mut data: *mut c_void = std::ptr::null_mut();
-                if WlanQueryInterface(h, &guid, wlan_intf_opcode_current_connection, None, &mut size, &mut data, None) != 0
-                    || data.is_null()
+                let mut info = if WlanQueryInterface(h, &guid, wlan_intf_opcode_current_connection, None, &mut size, &mut data, None) == 0
+                    && !data.is_null()
                 {
+                    let attrs = &*(data as *const WLAN_CONNECTION_ATTRIBUTES);
+                    let a = &attrs.wlanAssociationAttributes;
+                    let ssid_len = (a.dot11Ssid.uSSIDLength as usize).min(32);
+                    let info = WifiInfo {
+                        ssid: String::from_utf8_lossy(&a.dot11Ssid.ucSSID[..ssid_len]).into_owned(),
+                        bssid: a.dot11Bssid.iter().map(|b| format!("{b:02x}")).collect::<Vec<_>>().join(":"),
+                        quality: a.wlanSignalQuality,
+                        rx_rate_mbps: a.ulRxRate as f64 / 1000.0,
+                        tx_rate_mbps: a.ulTxRate as f64 / 1000.0,
+                        ..Default::default()
+                    };
+                    WlanFreeMemory(data);
+                    info
+                } else if connected {
+                    // Windows 11 24H2+: without location access ("Let desktop apps access your
+                    // location") the connection attributes are refused, since SSID and BSSID reveal
+                    // where the computer is. The interface still says it is connected: name the
+                    // network the way the taskbar does, and take the rates from the adapter.
+                    let (rx, tx) = link_speed_mbps(&guid);
+                    WifiInfo {
+                        ssid: network_name(&guid).unwrap_or_else(|| "Wi-Fi".into()),
+                        rx_rate_mbps: rx,
+                        tx_rate_mbps: tx,
+                        ..Default::default()
+                    }
+                } else {
                     continue;
-                }
-                let attrs = &*(data as *const WLAN_CONNECTION_ATTRIBUTES);
-                let a = &attrs.wlanAssociationAttributes;
-                let ssid_len = (a.dot11Ssid.uSSIDLength as usize).min(32);
-                let mut info = WifiInfo {
-                    ssid: String::from_utf8_lossy(&a.dot11Ssid.ucSSID[..ssid_len]).into_owned(),
-                    bssid: a.dot11Bssid.iter().map(|b| format!("{b:02x}")).collect::<Vec<_>>().join(":"),
-                    quality: a.wlanSignalQuality,
-                    rx_rate_mbps: a.ulRxRate as f64 / 1000.0,
-                    tx_rate_mbps: a.ulTxRate as f64 / 1000.0,
-                    ..Default::default()
                 };
-                WlanFreeMemory(data);
                 let mut d2: *mut c_void = std::ptr::null_mut();
                 if WlanQueryInterface(h, &guid, wlan_intf_opcode_rssi, None, &mut size, &mut d2, None) == 0 && !d2.is_null() {
                     info.rssi = *(d2 as *const i32);
                     WlanFreeMemory(d2);
+                }
+                if info.quality == 0 && info.rssi < 0 {
+                    // The mapping Windows uses for signal quality: -100 dBm = 0 %, -50 dBm = 100 %.
+                    info.quality = ((info.rssi + 100) * 2).clamp(0, 100) as u32;
                 }
                 let mut d3: *mut c_void = std::ptr::null_mut();
                 if WlanQueryInterface(h, &guid, wlan_intf_opcode_channel_number, None, &mut size, &mut d3, None) == 0
@@ -1637,6 +1659,46 @@ fn enumerate_volumes() -> Vec<Volume> {
         .filter(|i| mask & (1 << i) != 0)
         .filter_map(|i| volume_info(&format!("{}:", (b'A' + i) as char), true))
         .collect()
+}
+
+// ---- Wi-Fi without location access
+
+/// Receive / transmit link rates of an adapter, in Mb/s.
+fn link_speed_mbps(guid: &GUID) -> (f64, f64) {
+    unsafe {
+        let mut row = MIB_IF_ROW2::default();
+        if ConvertInterfaceGuidToLuid(guid, &mut row.InterfaceLuid).0 != 0 || GetIfEntry2(&mut row).0 != 0 {
+            return (0.0, 0.0);
+        }
+        let mbps = |bps: u64| if bps == 0 || bps == u64::MAX { 0.0 } else { bps as f64 / 1e6 };
+        (mbps(row.ReceiveLinkSpeed), mbps(row.TransmitLinkSpeed))
+    }
+}
+
+/// The name Windows gives the network an adapter is connected to (for Wi-Fi, normally the SSID),
+/// from the Network List Manager, which needs no location access.
+fn network_name(adapter: &GUID) -> Option<String> {
+    use windows::Win32::Networking::NetworkListManager::*;
+    use windows::Win32::System::Com::*;
+    unsafe {
+        // Fine if COM is already initialised on this thread in another mode.
+        let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
+        let nlm: INetworkListManager = CoCreateInstance(&NetworkListManager, None, CLSCTX_ALL).ok()?;
+        let conns = nlm.GetNetworkConnections().ok()?;
+        loop {
+            let mut item: [Option<INetworkConnection>; 1] = [None];
+            let mut fetched = 0u32;
+            if conns.Next(&mut item, Some(&mut fetched)).is_err() || fetched == 0 {
+                return None;
+            }
+            let Some(c) = item[0].take() else { return None };
+            if c.GetAdapterId().ok().as_ref() == Some(adapter) {
+                let name = c.GetNetwork().ok()?.GetName().ok()?;
+                let name = String::from_utf16_lossy(&name);
+                return if name.is_empty() { None } else { Some(name) };
+            }
+        }
+    }
 }
 
 // ---- battery

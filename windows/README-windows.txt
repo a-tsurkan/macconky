@@ -24,6 +24,10 @@ shows the same number for three minutes is a firmware constant and is ignored) a
 temperature / fan from the graphics driver. A dash means there is no sensor. Battery cycles are
 shown only when the firmware reports them.
 
+Windows 11 24H2+ gives programs the Wi-Fi SSID only with location access (Settings -> Privacy ->
+Location -> Let desktop apps access your location). Without it WinConky shows the network name
+Windows uses, the signal from RSSI and the adapter's link rate.
+
 SmartScreen may warn about an unknown publisher (the binary is not signed):
 More info -> Run anyway.
 
