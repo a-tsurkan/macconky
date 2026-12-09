@@ -160,6 +160,12 @@ fn main() {
         std::thread::sleep(std::time::Duration::from_secs_f64(opts.pause));
     }
     let gui = opts.snapshot.is_none() && !opts.console;
+    // After an update: an unedited default theme of an earlier version becomes the current one.
+    if gui {
+        if let Some(p) = app::upgrade_default_config(&opts) {
+            eprintln!("[winconky] updated the default theme in {} (old one: .bak)", p.display());
+        }
+    }
     // First start: put the default theme where the user can edit it.
     if gui && app::find_config(&opts).is_none() {
         let p = app::default_config_path();

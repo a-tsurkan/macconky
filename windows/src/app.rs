@@ -49,6 +49,32 @@ pub fn default_config_path() -> PathBuf {
     }
 }
 
+/// FNV-1a hashes of the Glass themes earlier versions wrote as the default config (line endings
+/// removed, trailing whitespace trimmed): 1.1.0 and the builds after it.
+const OLD_DEFAULT_CONFIGS: [u64; 3] = [0xb504_111b_2fcc_12f7, 0x3845_9425_d32c_a5bd, 0x841b_666e_c3ea_8bfb];
+
+fn config_hash(text: &str) -> u64 {
+    let norm = text.replace('\r', "");
+    norm.trim_end().bytes().fold(0xcbf2_9ce4_8422_2325u64, |h, b| (h ^ b as u64).wrapping_mul(0x0100_0000_01b3))
+}
+
+/// A config that is still exactly a default theme of an earlier version was never edited: it is
+/// replaced with the current theme, so new rows (GPU name, video memory…) appear after an update.
+/// The old file is kept next to it as conky.conf.bak. Returns the upgraded path.
+pub fn upgrade_default_config(opts: &Options) -> Option<PathBuf> {
+    if opts.config.is_some() {
+        return None;
+    }
+    let path = config_candidates().into_iter().find(|p| p.is_file())?;
+    let text = std::fs::read_to_string(&path).ok()?;
+    if !OLD_DEFAULT_CONFIGS.contains(&config_hash(&text)) {
+        return None;
+    }
+    let _ = std::fs::write(path.with_extension("conf.bak"), &text);
+    std::fs::write(&path, DEFAULT_CONFIG.replace('\n', "\r\n")).ok()?;
+    Some(path)
+}
+
 pub fn find_config(opts: &Options) -> Option<PathBuf> {
     if let Some(p) = &opts.config {
         return Some(p.clone());
@@ -146,5 +172,20 @@ impl App {
 
     pub fn uses(&self, what: &str) -> bool {
         self.cfg.text.contains(what) || self.cfg.settings.values().any(|v| v.as_string().contains(what))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn current_theme_is_not_an_old_default() {
+        assert!(!OLD_DEFAULT_CONFIGS.contains(&config_hash(DEFAULT_CONFIG)));
+    }
+
+    #[test]
+    fn hash_ignores_line_endings() {
+        assert_eq!(config_hash("a\nb\n"), config_hash("a\r\nb\r\n"));
     }
 }
