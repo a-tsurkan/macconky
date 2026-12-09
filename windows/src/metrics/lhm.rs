@@ -8,6 +8,7 @@
 
 #![allow(non_snake_case)]
 
+use std::ffi::c_void;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -253,53 +254,145 @@ unsafe fn objects(svc: &IWbemServices, wql: &str) -> Option<Vec<IWbemClassObject
 pub struct GigabyteBattery {
     pub cycles: Option<u32>,
     pub health: Option<f64>,
-    /// Raw results, for `--report`.
-    pub raw: Vec<String>,
 }
 
-/// GIGABYTE laptops (Aero, AORUS): their firmware leaves the ACPI cycle count at 0, but the
-/// embedded controller has it, behind GIGABYTE's ACPI WMI driver (installed with Control Center):
-/// `root\WMI` `GB_WMIACPI_Get`, methods `getBattCyc` / `getBattCyc1` (the larger counts) and
-/// `GetBatteryHealth`, each returning `Data`. Same calls as AeroCtl and the Linux aorus-laptop driver.
-pub unsafe fn gigabyte_battery(svc: &IWbemServices) -> Option<GigabyteBattery> {
+/// Methods of GB_WMIACPI_Get: (name, takes input, output parameter names).
+unsafe fn gigabyte_methods(svc: &IWbemServices) -> Option<Vec<(String, bool, Vec<String>)>> {
     unsafe {
-        let objs = objects(svc, "SELECT * FROM GB_WMIACPI_Get")?;
-        let inst = objs.first()?;
-        let path = get_string(inst, "__PATH")?;
-        let mut raw = Vec::new();
-        let mut call = |method: &str| -> Option<f64> {
-            let mut out: Option<IWbemClassObject> = None;
-            let r = svc.ExecMethod(&BSTR::from(path.as_str()), &BSTR::from(method), WBEM_GENERIC_FLAG_TYPE(0), None, None, Some(&mut out), None);
-            let v = match r {
-                Ok(()) => out.as_ref().and_then(|o| get_number(o, "Data")),
-                Err(e) => {
-                    raw.push(format!("{method}: error 0x{:08x}", e.code().0));
-                    return None;
-                }
+        let mut class: Option<IWbemClassObject> = None;
+        svc.GetObject(&BSTR::from("GB_WMIACPI_Get"), WBEM_GENERIC_FLAG_TYPE(0), None, Some(&mut class), None).ok()?;
+        let class = class?;
+        let mut methods = Vec::new();
+        class.BeginMethodEnumeration(0).ok()?;
+        for _ in 0..400 {
+            let mut name = BSTR::new();
+            let mut ins: Option<IWbemClassObject> = None;
+            let mut outs: Option<IWbemClassObject> = None;
+            // WBEM_S_NO_MORE_DATA is a success code: the end shows as an empty name.
+            if class.NextMethod(0, &mut name, &mut ins, &mut outs).is_err() || name.is_empty() {
+                break;
+            }
+            let params = |o: &Option<IWbemClassObject>| -> Vec<String> {
+                let Some(o) = o else { return Vec::new() };
+                let Ok(sa) = o.GetNames(PCWSTR::null(), WBEM_FLAG_NONSYSTEM_ONLY, std::ptr::null()) else { return Vec::new() };
+                let names = safearray_strings(sa);
+                let _ = windows::Win32::System::Ole::SafeArrayDestroy(sa);
+                names
             };
-            raw.push(format!("{method}: {v:?}"));
-            v
-        };
-        let c1 = call("getBattCyc");
-        let c2 = call("getBattCyc1");
-        let h = call("GetBatteryHealth");
-        let cycles = [c1, c2].into_iter().flatten().filter(|c| *c > 0.0 && *c < 10000.0).fold(None, |m: Option<f64>, c| Some(m.map_or(c, |m| m.max(c))));
-        Some(GigabyteBattery { cycles: cycles.map(|c| c as u32), health: h.filter(|h| *h > 0.0 && *h <= 100.0), raw })
+            let in_params = params(&ins);
+            methods.push((String::from_utf16_lossy(&name), !in_params.is_empty(), params(&outs)));
+        }
+        let _ = class.EndMethodEnumeration();
+        Some(methods)
     }
 }
 
-/// `--report`: GIGABYTE's battery methods, raw.
+/// Calls a getter without input; its first numeric output ("Data" on GIGABYTE).
+unsafe fn call_getter(svc: &IWbemServices, path: &str, method: &str, outs: &[String]) -> Result<Option<f64>, i32> {
+    unsafe {
+        let mut res: Option<IWbemClassObject> = None;
+        svc.ExecMethod(&BSTR::from(path), &BSTR::from(method), WBEM_GENERIC_FLAG_TYPE(0), None, None, Some(&mut res), None)
+            .map_err(|e| e.code().0)?;
+        let Some(o) = res else { return Ok(None) };
+        let mut names: Vec<&String> = outs.iter().filter(|p| p.as_str() == "Data").collect();
+        names.extend(outs.iter().filter(|p| p.as_str() != "Data" && p.as_str() != "ReturnValue"));
+        Ok(names.iter().find_map(|p| get_number(&o, p)))
+    }
+}
+
+/// GIGABYTE laptops (Aero, AORUS): their firmware leaves the ACPI cycle count at 0 and copies the
+/// design capacity into the full-charge one; the embedded controller has the real values behind
+/// GIGABYTE's ACPI WMI driver (installed with Control Center): `root\WMI` `GB_WMIACPI_Get`,
+/// getters such as `getBattCyc` / `getBattCyc1` and `GetBatteryHealth` (as AeroCtl and the Linux
+/// aorus-laptop driver call them). Method names differ between models, so every getter without
+/// input whose name mentions the battery's cycles or health is asked.
+pub unsafe fn gigabyte_battery(svc: &IWbemServices) -> Option<GigabyteBattery> {
+    unsafe {
+        let methods = gigabyte_methods(svc)?;
+        let inst = objects(svc, "SELECT * FROM GB_WMIACPI_Get")?;
+        let path = get_string(inst.first()?, "__PATH")?;
+        let (mut cycles, mut health): (Option<f64>, Option<f64>) = (None, None);
+        for (name, has_in, outs) in &methods {
+            let l = name.to_lowercase();
+            if *has_in || !l.contains("bat") {
+                continue;
+            }
+            let is_cycles = l.contains("cyc");
+            let is_health = l.contains("health");
+            if !is_cycles && !is_health {
+                continue;
+            }
+            let Ok(Some(v)) = call_getter(svc, &path, name, outs) else { continue };
+            if is_cycles && v > 0.0 && v < 10000.0 {
+                cycles = Some(cycles.map_or(v, |c| c.max(v)));
+            }
+            if is_health && v > 0.0 && v <= 100.0 {
+                health = Some(v);
+            }
+        }
+        Some(GigabyteBattery { cycles: cycles.map(|c| c as u32), health })
+    }
+}
+
+/// `--report`: GIGABYTE's WMI interface, raw: its classes, the methods of GB_WMIACPI_Get with
+/// their output parameters, and what each battery-looking getter answers (or the error, e.g.
+/// 0x80041003 "access denied" when the methods are reserved to administrators).
 pub fn gigabyte_report() -> Vec<String> {
     std::thread::spawn(|| unsafe {
         let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
+        let mut out = Vec::new();
         let Some(svc) = connect("ROOT\\WMI") else { return vec!["no root\\WMI".to_string()] };
-        match gigabyte_battery(&svc) {
-            Some(g) => g.raw,
-            None => vec!["GB_WMIACPI_Get: not present (GIGABYTE ACPI WMI driver not installed, or not a GIGABYTE laptop)".to_string()],
+        match objects(&svc, "SELECT * FROM meta_class WHERE __CLASS LIKE 'GB%'") {
+            Some(classes) => {
+                let names: Vec<String> = classes.iter().filter_map(|c| get_string(c, "__CLASS")).collect();
+                out.push(format!("classes: {}", if names.is_empty() { "none".into() } else { names.join(", ") }));
+            }
+            None => out.push("classes: query failed".into()),
         }
+        let instances = objects(&svc, "SELECT * FROM GB_WMIACPI_Get");
+        out.push(format!("GB_WMIACPI_Get instances: {}", instances.as_ref().map(|v| v.len().to_string()).unwrap_or("query failed".into())));
+        let path = instances.as_ref().and_then(|v| v.first()).and_then(|i| get_string(i, "__PATH"));
+        let Some(methods) = gigabyte_methods(&svc) else {
+            out.push("GB_WMIACPI_Get: class not found (GIGABYTE ACPI WMI driver missing)".into());
+            return out;
+        };
+        out.push(format!(
+            "methods: {}",
+            methods.iter().map(|m| format!("{}{}", m.0, if m.1 { "(in)" } else { "" })).collect::<Vec<_>>().join(", ")
+        ));
+        let Some(path) = path else {
+            out.push("no instance to call the methods on".into());
+            return out;
+        };
+        for (name, has_in, outs) in &methods {
+            let l = name.to_lowercase();
+            if *has_in || !(l.contains("batt") || l.contains("cyc") || l.contains("health")) {
+                continue;
+            }
+            match call_getter(&svc, &path, name, outs) {
+                Err(code) => out.push(format!("{name}(): error 0x{:08x}{}", code, if code as u32 == 0x8004_1003 { " (access denied: needs administrator)" } else { "" })),
+                Ok(v) => out.push(format!("{name}(): {v:?} (outputs {})", outs.join(", "))),
+            }
+        }
+        out
     })
     .join()
     .unwrap_or_default()
+}
+
+unsafe fn safearray_strings(sa: *mut SAFEARRAY) -> Vec<String> {
+    use windows::Win32::System::Ole::{SafeArrayGetElement, SafeArrayGetLBound, SafeArrayGetUBound};
+    let mut out = Vec::new();
+    unsafe {
+        let (Ok(lo), Ok(hi)) = (SafeArrayGetLBound(sa, 1), SafeArrayGetUBound(sa, 1)) else { return out };
+        for i in lo..=hi {
+            let mut b = BSTR::new();
+            if SafeArrayGetElement(sa, &i, &mut b as *mut BSTR as *mut c_void).is_ok() {
+                out.push(String::from_utf16_lossy(&b));
+            }
+        }
+    }
+    out
 }
 
 /// For `--report`: the listed properties of every object of a WQL query, one line per object.

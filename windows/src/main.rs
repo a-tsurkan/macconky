@@ -87,6 +87,12 @@ fn parse_options() -> Options {
                 std::process::exit(0)
             }
             "--report" => {
+                #[cfg(windows)]
+                {
+                    let admin = unsafe { windows::Win32::UI::Shell::IsUserAnAdmin() }.as_bool();
+                    println!("Administrator: {}", if admin { "yes" } else { "no" });
+                    println!("{}", fonts::rasterizer_report());
+                }
                 print!("{}", metrics::Monitor::new().report());
                 std::process::exit(0)
             }

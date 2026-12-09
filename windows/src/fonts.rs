@@ -483,3 +483,23 @@ fn list_candidates() -> Vec<Candidate> {
     }
     out
 }
+
+/// `--report`: whether DirectWrite rasterizes here, and how smooth its output is (an antialiased
+/// glyph has many coverage levels; an aliased one, two).
+#[cfg(windows)]
+pub fn rasterizer_report() -> String {
+    let dir = std::env::var("WINDIR").unwrap_or_else(|_| "C:\\Windows".into());
+    let path = PathBuf::from(dir).join("Fonts").join("segoeui.ttf");
+    let Ok(data) = std::fs::read(&path) else { return format!("Text: cannot read {}", path.display()) };
+    let Some(gid) = ttf_parser::Face::parse(&data, 0).ok().and_then(|f| f.glyph_index('a')) else {
+        return "Text: no glyph 'a' in Segoe UI".into();
+    };
+    let mut r = crate::dwrite::Rasterizer::new();
+    match r.raster(usize::MAX, &path, 0, gid.0, 14.0, 0.0) {
+        Some(b) => {
+            let levels: std::collections::HashSet<u8> = b.cov.iter().copied().collect();
+            format!("Text: DirectWrite, 'a' at 14 px = {}x{} px, {} coverage levels", b.w, b.h, levels.len())
+        }
+        None => "Text: DirectWrite unavailable, ab_glyph fallback".into(),
+    }
+}

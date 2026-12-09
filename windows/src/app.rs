@@ -51,12 +51,13 @@ pub fn default_config_path() -> PathBuf {
 
 /// FNV-1a hashes of the Glass themes earlier versions wrote as the default config (line endings
 /// removed, trailing whitespace trimmed): 1.1.0 and the builds after it.
-const OLD_DEFAULT_CONFIGS: [u64; 5] = [
+const OLD_DEFAULT_CONFIGS: [u64; 6] = [
     0xb504_111b_2fcc_12f7,
     0x3845_9425_d32c_a5bd,
     0x841b_666e_c3ea_8bfb,
     0x4d89_503e_bbf0_3f70,
     0x8cfe_4daf_72fe_1821,
+    0xe1c1_2320_1f53_cf89,
 ];
 
 fn config_hash(text: &str) -> u64 {
