@@ -205,8 +205,28 @@ fn blur_available() -> bool {
     let reg = crate::metrics::win::reg_dword(HKEY_CURRENT_USER, key, "EnableTransparency");
     let transparency = reg.unwrap_or(1) != 0;
     let remote = unsafe { GetSystemMetrics(SM_REMOTESESSION) } != 0;
-    debug(&format!("EnableTransparency {reg:?}, remote session {remote}"));
-    transparency && !remote
+    let software = software_display();
+    debug(&format!("EnableTransparency {reg:?}, remote session {remote}, software display {software}"));
+    transparency && !remote && !software
+}
+
+/// True when every display adapter on the desktop is a Microsoft software / virtual one (Basic Display,
+/// Hyper-V, Remote Display): DWM draws the blur black there.
+fn software_display() -> bool {
+    let mut names = Vec::new();
+    for i in 0.. {
+        let mut dd = DISPLAY_DEVICEW { cb: std::mem::size_of::<DISPLAY_DEVICEW>() as u32, ..Default::default() };
+        if !unsafe { EnumDisplayDevicesW(PCWSTR::null(), i, &mut dd, 0) }.as_bool() {
+            break;
+        }
+        if dd.StateFlags & DISPLAY_DEVICE_ATTACHED_TO_DESKTOP != DISPLAY_DEVICE_STATE_FLAGS(0) {
+            let end = dd.DeviceString.iter().position(|&c| c == 0).unwrap_or(dd.DeviceString.len());
+            names.push(String::from_utf16_lossy(&dd.DeviceString[..end]));
+        }
+    }
+    debug(&format!("display adapters: {names:?}"));
+    !names.is_empty()
+        && names.iter().all(|n| ["Microsoft Basic", "Microsoft Hyper-V", "Microsoft Remote"].iter().any(|p| n.starts_with(p)))
 }
 
 fn set_blur(hwnd: HWND, on: bool, acrylic: bool) {
@@ -484,7 +504,7 @@ impl State {
 
     fn update_blur(&mut self) {
         let want = self.app.renderer.style.blur && blur_available();
-        debug(&format!("blur: config {} available {} -> {}", self.app.renderer.style.blur, blur_available(), want));
+        debug(&format!("blur: config {} -> {}", self.app.renderer.style.blur, want));
         if self.blur_on != Some(want) {
             if want || self.blur_on.is_some() {
                 set_blur(self.hwnd, want, self.app.renderer.style.blur_material == "acrylic");

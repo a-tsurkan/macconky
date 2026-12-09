@@ -70,7 +70,7 @@ jobs:
             $g = [System.Drawing.Graphics]::FromImage($bmp)
             $g.CopyFromScreen($b.Location, [System.Drawing.Point]::Empty, $b.Size)
             $bmp.Save("$out\desktop-$($case.name).png")
-            (New-Object -ComObject Shell.Application).UndoMinimizeALL()
+            (New-Object -ComObject Shell.Application).ToggleDesktop()
             if (-not $gui.WaitForExit(30000)) { $gui.Kill(); throw "window mode did not quit after -i 8" }
             Get-Content "$out\gui-$($case.name).err.txt"
             if ($gui.ExitCode -ne 0) { throw "window mode exited with $($gui.ExitCode)" }
